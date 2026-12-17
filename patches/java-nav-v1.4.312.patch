@@ -1,0 +1,4935 @@
+diff --git a/src/main/ipc/java-nav.ts b/src/main/ipc/java-nav.ts
+new file mode 100644
+index 000000000..a5e8abb0d
+--- /dev/null
++++ b/src/main/ipc/java-nav.ts
+@@ -0,0 +1,146 @@
++import { ipcMain, type IpcMainInvokeEvent } from 'electron'
++import type { Store } from '../persistence/loading-store/store'
++import type { JavaNavQuery, JavaNavResult } from '../../shared/java-nav/java-nav-ipc-types'
++import { resolveDesktopAuthorizedPath } from './filesystem/access/local-file-access-resolution'
++import { listQuickOpenFiles } from './filesystem/search/filesystem-list-files'
++import { createSenderScopedRequestCancellations } from './renderer-requests/sender-scoped-request-cancellation'
++import { getLocalGitOptionsForRegisteredWorktree } from './worktrees/local-worktree-runtime-options'
++import { listRegisteredWorktreeRoots } from './worktrees/removal/registered-worktree-roots-cache'
++import { resolveBundledRipgrepWslRouting } from '../ripgrep/bundled-ripgrep-wsl-routing'
++import { runBundledRipgrepTextSearch } from '../ripgrep/bundled-ripgrep-text-search'
++import { windowsFsPath } from '../wsl/filesystem/wsl-unc-drive-fs-path'
++import { JavaRootIndex, getJavaRootIndex } from '../java-nav/java-root-index'
++import { queryJavaDefinition } from '../java-nav/java-definition-query'
++import { queryJavaReferences, type JavaTextSearch } from '../java-nav/java-references-query'
++import {
++  absoluteUnderRoot,
++  javaPathKey,
++  nestedRootsUnder,
++  relativeUnderRoot
++} from '../java-nav/java-nav-path-identity'
++
++const MAX_FILES_PER_ROOT = 30_000
++const MAX_TEXT_LENGTH = 2_000_000
++const EMPTY = { locations: [], texts: {} }
++
++function isValidQuery(query: JavaNavQuery): boolean {
++  return (
++    typeof query?.rootPath === 'string' &&
++    typeof query.filePath === 'string' &&
++    typeof query.text === 'string' &&
++    query.text.length <= MAX_TEXT_LENGTH &&
++    Number.isInteger(query.line) &&
++    Number.isInteger(query.column)
++  )
++}
++
++export function registerJavaNavHandlers(store: Store): void {
++  const requests = createSenderScopedRequestCancellations()
++
++  const run = async <T>(
++    event: IpcMainInvokeEvent,
++    query: JavaNavQuery,
++    answer: (ctx: {
++      root: string
++      selfPath: string
++      selfRelativePath: string
++      rootIndex: JavaRootIndex
++      signal: AbortSignal | undefined
++    }) => Promise<JavaNavResult<T>>
++  ): Promise<JavaNavResult<T>> => {
++    const controller = requests.begin(event, query?.requestToken)
++    try {
++      if (!isValidQuery(query)) {
++        return EMPTY
++      }
++      const root = await resolveDesktopAuthorizedPath(query.rootPath, store)
++      const rel = relativeUnderRoot(query.rootPath, query.filePath)
++      if (rel === null) {
++        return EMPTY
++      }
++      const rootIndex = getJavaRootIndex(
++        javaPathKey(root),
++        () =>
++          new JavaRootIndex(
++            root,
++            () =>
++              listQuickOpenFiles(
++                query.rootPath,
++                store,
++                nestedRootsUnder(root, listRegisteredWorktreeRoots()),
++                undefined,
++                MAX_FILES_PER_ROOT,
++                undefined,
++                ['.java']
++              ).then((paths) => paths.filter((path) => path.endsWith('.java'))),
++            windowsFsPath
++          )
++      )
++      await rootIndex.ensureFresh()
++      if (controller?.signal.aborted) {
++        return EMPTY
++      }
++      return await answer({
++        root,
++        selfPath: absoluteUnderRoot(root, rel),
++        selfRelativePath: rel.replaceAll('\\', '/'),
++        rootIndex,
++        signal: controller?.signal
++      })
++    } catch {
++      return EMPTY
++    } finally {
++      requests.finish(event, query?.requestToken, controller)
++    }
++  }
++
++  ipcMain.handle('javaNav:cancel', (event, requestToken: string) => {
++    if (typeof requestToken === 'string') {
++      requests.cancel(event, requestToken)
++    }
++  })
++
++  ipcMain.handle('javaNav:definition', (event, query: JavaNavQuery) =>
++    run(event, query, ({ root, selfPath, rootIndex }) =>
++      queryJavaDefinition({
++        rootIndex,
++        root,
++        selfPath,
++        text: query.text,
++        line: query.line,
++        column: query.column,
++        toFsPath: windowsFsPath
++      })
++    )
++  )
++
++  ipcMain.handle('javaNav:references', (event, query: JavaNavQuery) =>
++    run(event, query, ({ root, selfPath, selfRelativePath, rootIndex, signal }) => {
++      const { wslDistro, wslDistroForOutput } = resolveBundledRipgrepWslRouting(
++        root,
++        getLocalGitOptionsForRegisteredWorktree(store, query.rootPath, root).wslDistro
++      )
++      const search: JavaTextSearch = (options) =>
++        runBundledRipgrepTextSearch({
++          options,
++          rootPath: root,
++          resultRootPath: root,
++          wslDistro,
++          wslDistroForOutput,
++          signal,
++          onSpawn: () => () => undefined
++        })
++      return queryJavaReferences({
++        search,
++        root,
++        selfPath,
++        selfRelativePath,
++        text: query.text,
++        line: query.line,
++        column: query.column,
++        toFsPath: windowsFsPath,
++        stampOf: (path) => rootIndex.stampOf(path)
++      })
++    })
++  )
++}
+diff --git a/src/main/ipc/register-core-handlers/register-core-handlers.ts b/src/main/ipc/register-core-handlers/register-core-handlers.ts
+index 2dba9d6de..ced56c3f6 100644
+--- a/src/main/ipc/register-core-handlers/register-core-handlers.ts
++++ b/src/main/ipc/register-core-handlers/register-core-handlers.ts
+@@ -29,6 +29,7 @@ import { folderWorkspacePathsFromList } from '../../ai-vault/discovery/ai-vault-
+ import { registerLazyNativeChatHandlers } from '../lazy-native-chat-handlers'
+ import { registerLazyNativeChatFrameCaptureHandler } from '../../window/capture/lazy-native-chat-frame-capture'
+ import { registerNotificationHandlers } from '../notifications/notifications'
++import { registerJavaNavHandlers } from '../java-nav'
+ import { setAgentBrowserBridgeRef, registerBrowserHandlers } from '../browser/browser'
+ import { registerSessionHandlers } from '../session'
+ import { registerSettingsHandlers } from '../settings/settings'
+@@ -138,6 +139,7 @@ export async function registerCoreHandlers(
+     }
+     registerStatsHandlers(stats)
+     registerNotificationHandlers(store, runtime)
++    registerJavaNavHandlers(store)
+     registerSettingsHandlers(store, agentAwakeService)
+     registerAgentCliAutoUpdate(runtime)
+     registerDesktopReceipts(runtime)
+diff --git a/src/main/ipc/worktrees/removal/registered-worktree-roots-cache.ts b/src/main/ipc/worktrees/removal/registered-worktree-roots-cache.ts
+index bfca3a8ba..7f4a12aa1 100644
+--- a/src/main/ipc/worktrees/removal/registered-worktree-roots-cache.ts
++++ b/src/main/ipc/worktrees/removal/registered-worktree-roots-cache.ts
+@@ -322,3 +322,7 @@ export async function isPathAllowedByCanonicalRegisteredRoot(
+   }
+   return allowed
+ }
++
++export function listRegisteredWorktreeRoots(): string[] {
++  return [...registeredWorktreeRoots]
++}
+diff --git a/src/main/java-nav/java-definition-query.ts b/src/main/java-nav/java-definition-query.ts
+new file mode 100644
+index 000000000..f4c356e27
+--- /dev/null
++++ b/src/main/java-nav/java-definition-query.ts
+@@ -0,0 +1,51 @@
++import { resolveJavaDefinition, type JavaLocation } from '../../shared/java-nav/java-nav-api'
++import type { JavaNavLocation, JavaNavResult } from '../../shared/java-nav/java-nav-ipc-types'
++import type { JavaRootIndex } from './java-root-index'
++import { readDestinationTexts } from './java-nav-destination-texts'
++import { javaPathKey, toPosixRelative } from './java-nav-path-identity'
++
++const MAX_LOCATIONS = 50
++// Hover answers stay small; further destinations are dropped rather than shipped.
++const MAX_DESTINATION_FILES = 5
++
++export async function queryJavaDefinition(args: {
++  rootIndex: JavaRootIndex
++  root: string
++  selfPath: string
++  text: string
++  line: number
++  column: number
++  toFsPath: (path: string) => string
++}): Promise<JavaNavResult<JavaNavLocation>> {
++  const { rootIndex, root, selfPath, text, line, column, toFsPath } = args
++  const resolve = (): JavaLocation[] =>
++    resolveJavaDefinition(rootIndex.index, { filePath: selfPath, text, line, column })
++  await rootIndex.refreshFiles([selfPath])
++  let hits = resolve()
++  // Only the files an answer points into are re-checked; a changed one may move its targets.
++  if (hits.length > 0 && (await rootIndex.refreshFiles(hits.map((hit) => hit.filePath)))) {
++    hits = resolve()
++  }
++  const selfKey = javaPathKey(selfPath)
++  const seen = new Set<string>()
++  const locations: JavaNavLocation[] = []
++  for (const hit of hits) {
++    const id = `${javaPathKey(hit.filePath)}:${hit.line}:${hit.column}`
++    if (seen.has(id) || locations.length >= MAX_LOCATIONS) {
++      continue
++    }
++    seen.add(id)
++    locations.push({
++      ...hit,
++      relativePath: toPosixRelative(root, hit.filePath),
++      self: javaPathKey(hit.filePath) === selfKey
++    })
++  }
++  const texts = await readDestinationTexts(
++    locations.filter((l) => !l.self).map((l) => l.filePath),
++    MAX_DESTINATION_FILES,
++    toFsPath,
++    (path) => rootIndex.stampOf(path)
++  )
++  return { locations: locations.filter((l) => l.self || l.filePath in texts), texts }
++}
+diff --git a/src/main/java-nav/java-nav-destination-texts.ts b/src/main/java-nav/java-nav-destination-texts.ts
+new file mode 100644
+index 000000000..20815a726
+--- /dev/null
++++ b/src/main/java-nav/java-nav-destination-texts.ts
+@@ -0,0 +1,72 @@
++import { readFile } from 'node:fs/promises'
++import type { FileStamp } from './java-root-index'
++
++const MAX_FILE_BYTES = 1_500_000
++const MAX_TOTAL_BYTES = 6_000_000
++const MAX_CACHED_FILES = 40
++const MAX_CACHED_CHARS = 24_000_000
++
++type CachedText = { stamp: FileStamp; text: string }
++
++// Insertion order doubles as recency; entries are valid only while the index stamp is unchanged.
++const cache = new Map<string, CachedText>()
++let cachedChars = 0
++
++function remember(path: string, entry: CachedText): void {
++  cachedChars -= cache.get(path)?.text.length ?? 0
++  cache.delete(path)
++  cache.set(path, entry)
++  cachedChars += entry.text.length
++  for (const [oldest, old] of cache) {
++    if (cache.size <= MAX_CACHED_FILES && cachedChars <= MAX_CACHED_CHARS) {
++      return
++    }
++    cachedChars -= old.text.length
++    cache.delete(oldest)
++  }
++}
++
++async function textOf(
++  path: string,
++  toFsPath: (path: string) => string,
++  stampOf: (path: string) => FileStamp | undefined
++): Promise<string | null> {
++  const stamp = stampOf(path)
++  const cached = cache.get(path)
++  if (stamp && cached?.stamp.mtimeMs === stamp.mtimeMs && cached.stamp.size === stamp.size) {
++    remember(path, cached)
++    return cached.text
++  }
++  try {
++    const text = await readFile(toFsPath(path), 'utf8')
++    if (stamp) {
++      remember(path, { stamp, text })
++    }
++    return text
++  } catch {
++    return null
++  }
++}
++
++/** Disk text of the first `maxFiles` distinct files; files over a limit are omitted so callers drop their hits. */
++export async function readDestinationTexts(
++  paths: string[],
++  maxFiles: number,
++  toFsPath: (path: string) => string,
++  stampOf: (path: string) => FileStamp | undefined
++): Promise<Record<string, string>> {
++  const texts: Record<string, string> = {}
++  let total = 0
++  const unique = [...new Set(paths)].slice(0, maxFiles)
++  const loaded = await Promise.all(
++    unique.map(async (path) => [path, await textOf(path, toFsPath, stampOf)] as const)
++  )
++  for (const [path, text] of loaded) {
++    if (text === null || text.length > MAX_FILE_BYTES || total + text.length > MAX_TOTAL_BYTES) {
++      continue
++    }
++    total += text.length
++    texts[path] = text
++  }
++  return texts
++}
+diff --git a/src/main/java-nav/java-nav-path-identity.ts b/src/main/java-nav/java-nav-path-identity.ts
+new file mode 100644
+index 000000000..1001a6c97
+--- /dev/null
++++ b/src/main/java-nav/java-nav-path-identity.ts
+@@ -0,0 +1,34 @@
++import { isAbsolute, join, normalize, relative, sep } from 'node:path'
++
++/** One spelling per file: normalized separators and an upper-case drive letter on Windows. */
++export function canonicalJavaPath(path: string): string {
++  const normalized = normalize(path)
++  return /^[a-z]:/.test(normalized) ? normalized[0].toUpperCase() + normalized.slice(1) : normalized
++}
++
++/** Comparison key; Windows paths are case-insensitive. */
++export function javaPathKey(path: string): string {
++  return process.platform === 'win32'
++    ? canonicalJavaPath(path).toLowerCase()
++    : canonicalJavaPath(path)
++}
++
++export function toPosixRelative(root: string, absolutePath: string): string {
++  return relative(root, absolutePath).replaceAll('\\', '/')
++}
++
++/** The query's file as a path under `requestRoot`, or null when it escapes the root. */
++export function relativeUnderRoot(requestRoot: string, filePath: string): string | null {
++  const rel = isAbsolute(filePath) ? relative(requestRoot, filePath) : normalize(filePath)
++  return rel === '' || rel.split(/[\\/]/)[0] === '..' || isAbsolute(rel) ? null : rel
++}
++
++/** Roots of other worktrees nested inside `root`, which a listing of `root` must skip. */
++export function nestedRootsUnder(root: string, otherRoots: string[]): string[] {
++  const prefix = javaPathKey(root).replace(/[\\/]+$/, '') + sep
++  return otherRoots.filter((other) => javaPathKey(other).startsWith(prefix))
++}
++
++export function absoluteUnderRoot(root: string, relativePath: string): string {
++  return canonicalJavaPath(join(root, relativePath))
++}
+diff --git a/src/main/java-nav/java-references-query.ts b/src/main/java-nav/java-references-query.ts
+new file mode 100644
+index 000000000..177d02290
+--- /dev/null
++++ b/src/main/java-nav/java-references-query.ts
+@@ -0,0 +1,78 @@
++import type { SearchOptions } from '../../shared/file-search/code-search-types'
++import { javaIdentifierAt } from '../../shared/java-nav/java-nav-api'
++import type { JavaNavReference, JavaNavResult } from '../../shared/java-nav/java-nav-ipc-types'
++import { readDestinationTexts } from './java-nav-destination-texts'
++import { absoluteUnderRoot, javaPathKey } from './java-nav-path-identity'
++import { findWholeWordMatches } from './java-whole-word-matches'
++import type { FileStamp } from './java-root-index'
++
++const MAX_REFERENCES = 200
++const MAX_DESTINATION_FILES = 20
++
++export type JavaTextSearch = (options: SearchOptions) => Promise<{
++  files: {
++    relativePath: string
++    matches: { line: number; column: number; matchLength: number }[]
++  }[]
++  truncated: boolean
++}>
++
++/** Whole-word, case-sensitive text matches of the identifier under the cursor. */
++export async function queryJavaReferences(args: {
++  search: JavaTextSearch
++  root: string
++  selfPath: string
++  selfRelativePath: string
++  text: string
++  line: number
++  column: number
++  toFsPath: (path: string) => string
++  stampOf: (path: string) => FileStamp | undefined
++}): Promise<JavaNavResult<JavaNavReference>> {
++  const { search, root, selfPath, selfRelativePath, text, line, column, toFsPath, stampOf } = args
++  const name = javaIdentifierAt(text, line, column)?.name
++  if (!name) {
++    return { locations: [], texts: {} }
++  }
++  const found = await search({
++    query: name,
++    rootPath: root,
++    caseSensitive: true,
++    wholeWord: true,
++    includePattern: '*.java',
++    maxResults: MAX_REFERENCES
++  })
++  const selfKey = javaPathKey(selfPath)
++  // The buffer is the truth for the open file: ripgrep only sees what is saved on disk.
++  const references: JavaNavReference[] = findWholeWordMatches(text, name, MAX_REFERENCES).map(
++    (m) => ({ filePath: selfPath, relativePath: selfRelativePath, self: true, ...m })
++  )
++  for (const file of found.files) {
++    const filePath = absoluteUnderRoot(root, file.relativePath)
++    if (javaPathKey(filePath) === selfKey) {
++      continue
++    }
++    for (const m of file.matches) {
++      references.push({
++        filePath,
++        relativePath: file.relativePath,
++        self: false,
++        line: m.line,
++        column: m.column,
++        endColumn: m.column + m.matchLength
++      })
++    }
++  }
++  const texts = await readDestinationTexts(
++    references.filter((r) => !r.self).map((r) => r.filePath),
++    MAX_DESTINATION_FILES,
++    toFsPath,
++    stampOf
++  )
++  const kept = references.filter((r) => r.self || r.filePath in texts)
++  return {
++    locations: kept.slice(0, MAX_REFERENCES),
++    texts,
++    truncated: found.truncated || kept.length < references.length
++  }
++}
+diff --git a/src/main/java-nav/java-root-index.ts b/src/main/java-nav/java-root-index.ts
+new file mode 100644
+index 000000000..266534140
+--- /dev/null
++++ b/src/main/java-nav/java-root-index.ts
+@@ -0,0 +1,154 @@
++import { readFile, stat } from 'node:fs/promises'
++import { JavaWorkspaceIndex } from '../../shared/java-nav/java-nav-api'
++import { absoluteUnderRoot } from './java-nav-path-identity'
++
++export type FileStamp = { mtimeMs: number; size: number }
++
++const MAX_FILE_BYTES = 2 * 1024 * 1024
++const BATCH_SIZE = 32
++// Additions and removals are only noticed by a full relist + stat sweep, at most this often.
++const SWEEP_INTERVAL_MS = 30_000
++// A huge or slow first build answers from the partial index and finishes in the background.
++const DEFAULT_BUILD_DEADLINE_MS = 4000
++
++type LoadedFile =
++  | { kind: 'same' }
++  | { kind: 'drop'; path: string }
++  | { kind: 'set'; path: string; text: string; stamp: FileStamp }
++
++const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
++
++/** Symbols of every .java file under one workspace root, built lazily and kept fresh per file. */
++export class JavaRootIndex {
++  readonly index = new JavaWorkspaceIndex()
++  private stamps = new Map<string, FileStamp>()
++  private building: Promise<void> | null = null
++  private sweeping: Promise<void> | null = null
++  private built = false
++  private lastSweepAt = 0
++
++  constructor(
++    private readonly root: string,
++    /** Relative paths of the root's .java files. */
++    private readonly listFiles: () => Promise<string[]>,
++    private readonly toFsPath: (path: string) => string = (path) => path,
++    private readonly buildDeadlineMs = DEFAULT_BUILD_DEADLINE_MS
++  ) {}
++
++  get isComplete(): boolean {
++    return this.built
++  }
++
++  stampOf(path: string): FileStamp | undefined {
++    return this.stamps.get(path)
++  }
++
++  /** Waits for the first build up to the deadline; afterwards only schedules a background sweep. */
++  async ensureFresh(): Promise<void> {
++    if (!this.built) {
++      this.building ??= this.sweep().then(
++        () => {
++          this.built = true
++        },
++        (error: unknown) => {
++          this.building = null
++          throw error
++        }
++      )
++      // A build that fails after the deadline already answered must not surface as unhandled.
++      this.building.catch(() => undefined)
++      await Promise.race([
++        this.building,
++        new Promise<void>((resolve) => setTimeout(resolve, this.buildDeadlineMs))
++      ])
++      return
++    }
++    if (!this.sweeping && Date.now() - this.lastSweepAt > SWEEP_INTERVAL_MS) {
++      this.sweeping = this.sweep()
++        .catch(() => undefined)
++        .finally(() => {
++          this.sweeping = null
++        })
++    }
++  }
++
++  /** Cheap per-file revalidation (one stat each); true when any file's symbols were replaced or removed. */
++  async refreshFiles(paths: string[]): Promise<boolean> {
++    return this.refreshBatch([...new Set(paths)])
++  }
++
++  private async sweep(): Promise<void> {
++    this.lastSweepAt = Date.now()
++    // Sorted and applied in order, so the index (and the order of ambiguous answers) is stable.
++    const paths = (await this.listFiles()).map((rel) => absoluteUnderRoot(this.root, rel)).sort()
++    const live = new Set(paths)
++    for (const known of this.stamps.keys()) {
++      if (!live.has(known)) {
++        this.drop(known)
++      }
++    }
++    for (let i = 0; i < paths.length; i += BATCH_SIZE) {
++      await this.refreshBatch(paths.slice(i, i + BATCH_SIZE))
++      await yieldToEventLoop()
++    }
++    this.lastSweepAt = Date.now()
++  }
++
++  private drop(path: string): boolean {
++    const existed = this.stamps.delete(path)
++    this.index.removeFile(path)
++    return existed
++  }
++
++  /** Reads concurrently but applies in the given order. */
++  private async refreshBatch(paths: string[]): Promise<boolean> {
++    const loaded = await Promise.all(paths.map((path) => this.load(path)))
++    let changed = false
++    for (const file of loaded) {
++      if (file.kind === 'drop') {
++        changed = this.drop(file.path) || changed
++      } else if (file.kind === 'set') {
++        this.index.setFile(file.path, file.text)
++        this.stamps.set(file.path, file.stamp)
++        changed = true
++      }
++    }
++    return changed
++  }
++
++  private async load(path: string): Promise<LoadedFile> {
++    try {
++      const fsPath = this.toFsPath(path)
++      const info = await stat(fsPath)
++      if (!info.isFile() || info.size > MAX_FILE_BYTES) {
++        return { kind: 'drop', path }
++      }
++      const known = this.stamps.get(path)
++      if (known && known.mtimeMs === info.mtimeMs && known.size === info.size) {
++        return { kind: 'same' }
++      }
++      const stamp = { mtimeMs: info.mtimeMs, size: info.size }
++      return { kind: 'set', path, text: await readFile(fsPath, 'utf8'), stamp }
++    } catch {
++      return { kind: 'drop', path }
++    }
++  }
++}
++
++const MAX_ROOTS = 6
++const roots = new Map<string, JavaRootIndex>()
++
++/** Small LRU of per-root indexes; `key` must already be a comparison key. */
++export function getJavaRootIndex(key: string, create: () => JavaRootIndex): JavaRootIndex {
++  let entry = roots.get(key)
++  if (entry) {
++    roots.delete(key)
++  } else {
++    entry = create()
++    if (roots.size >= MAX_ROOTS) {
++      roots.delete(roots.keys().next().value as string)
++    }
++  }
++  roots.set(key, entry)
++  return entry
++}
+diff --git a/src/main/java-nav/java-whole-word-matches.ts b/src/main/java-nav/java-whole-word-matches.ts
+new file mode 100644
+index 000000000..d90bc280f
+--- /dev/null
++++ b/src/main/java-nav/java-whole-word-matches.ts
+@@ -0,0 +1,23 @@
++export type WholeWordMatch = { line: number; column: number; endColumn: number }
++
++function isIdentifierPart(char: string | undefined): boolean {
++  return char !== undefined && /[\p{L}\p{N}_$]/u.test(char)
++}
++
++/** Case-sensitive whole-identifier occurrences of `name` in `text`, 1-based. */
++export function findWholeWordMatches(text: string, name: string, limit: number): WholeWordMatch[] {
++  const matches: WholeWordMatch[] = []
++  const lines = text.split(/\r\n|\r|\n/)
++  for (let i = 0; i < lines.length && matches.length < limit; i++) {
++    const content = lines[i]
++    let from = content.indexOf(name)
++    while (from !== -1 && matches.length < limit) {
++      const end = from + name.length
++      if (!isIdentifierPart(content[from - 1]) && !isIdentifierPart(content[end])) {
++        matches.push({ line: i + 1, column: from + 1, endColumn: end + 1 })
++      }
++      from = content.indexOf(name, from + 1)
++    }
++  }
++  return matches
++}
+diff --git a/src/preload/api-types.ts b/src/preload/api-types.ts
+index 6d94a5b1b..7f0acb993 100644
+--- a/src/preload/api-types.ts
++++ b/src/preload/api-types.ts
+@@ -96,6 +96,7 @@ import type {
+ } from './api/workspaces/workspace-port-api'
+ import type { LinkPreviewApi } from './api/link-preview/link-preview-api'
+ import type { WorkspaceSessionApi } from './api/workspaces/workspace-session-api'
++import type { JavaNavApi } from '../shared/java-nav/java-nav-ipc-types'
+ import type {
+   FolderWorkspacesApi,
+   SparsePresetsApi,
+@@ -208,6 +209,7 @@ export type PreloadApi = {
+   ssh: SshApi
+   /** Desktop only: an unmanaged ssh login to a host whose move is blocked. */
+   plainSsh?: PlainSshTerminalApi
++  javaNav?: JavaNavApi
+   /** COMPAT(legacy-relay-bridge): desktop-only, revisit 2027-01-15. */
+   legacyRelayBridge?: LegacyRelayBridgeApi
+   /** Desktop only: heavy background work paused after repeated crashes. */
+diff --git a/src/preload/api/java-nav/java-nav-bridge.ts b/src/preload/api/java-nav/java-nav-bridge.ts
+new file mode 100644
+index 000000000..8d7bf14ea
+--- /dev/null
++++ b/src/preload/api/java-nav/java-nav-bridge.ts
+@@ -0,0 +1,8 @@
++import { ipcRenderer } from 'electron'
++import type { JavaNavApi } from '../../../shared/java-nav/java-nav-ipc-types'
++
++export const javaNavApi = {
++  definition: (query) => ipcRenderer.invoke('javaNav:definition', query),
++  references: (query) => ipcRenderer.invoke('javaNav:references', query),
++  cancel: (requestToken) => ipcRenderer.invoke('javaNav:cancel', requestToken)
++} satisfies JavaNavApi
+diff --git a/src/preload/index.ts b/src/preload/index.ts
+index debd8772b..c3c345e6c 100644
+--- a/src/preload/index.ts
++++ b/src/preload/index.ts
+@@ -75,6 +75,7 @@ import { sessionApi } from './api/workspaces/session-bridge'
+ import { updaterApi } from './api/updater/updater-bridge'
+ import { docPreviewApi } from './api/document-preview/doc-preview-bridge'
+ import { notebookApi } from './api/document-preview/notebook-bridge'
++import { javaNavApi } from './api/java-nav/java-nav-bridge'
+ import { fsApi } from './api/filesystem/fs-bridge'
+ import { gitApi } from './api/source-control/git-bridge'
+ import { uiApi } from './api/window-ui/ui-bridge'
+@@ -197,6 +198,7 @@ const api = {
+   updater: updaterApi,
+   docPreview: docPreviewApi,
+   notebook: notebookApi,
++  javaNav: javaNavApi,
+   fs: fsApi,
+   git: gitApi,
+   ui: uiApi,
+diff --git a/src/renderer/src/components/editor/diff/monaco-view/DiffViewer.tsx b/src/renderer/src/components/editor/diff/monaco-view/DiffViewer.tsx
+index 6de6460b6..8be0d5385 100644
+--- a/src/renderer/src/components/editor/diff/monaco-view/DiffViewer.tsx
++++ b/src/renderer/src/components/editor/diff/monaco-view/DiffViewer.tsx
+@@ -49,6 +49,7 @@ import { withoutByteOrderMark } from '../../../../../../shared/text/byte-order-m
+ import { appStoreActions } from '@/store/actions'
+ import { useEditorAutoFocusOwnerRef } from '../../commands/editor-command-owner-context'
+ import { useMountedEditorPendingFocus } from '../../commands/pending-editor-focus-request'
++import { attachJavaNavigationToDiff } from '@/lib/monaco-languages/java-navigation/attach-java-navigation'
+ 
+ export default function DiffViewer({
+   modelKey,
+@@ -306,6 +307,7 @@ export default function DiffViewer({
+       setupCopy(modifiedEditor, monaco, filePath, propsRef)
+       diffHistoryCleanupRef.current?.()
+       diffHistoryCleanupRef.current = installMonacoDiffHistoryBindings(diffEditor)
++      attachJavaNavigationToDiff(monaco, diffEditor, { worktreeId, relativePath })
+       setModifiedEditor(modifiedEditor)
+ 
+       if (editable) {
+@@ -346,6 +348,7 @@ export default function DiffViewer({
+       viewStateId,
+       worktreeId,
+       filePath,
++      relativePath,
+       sideBySide,
+       registerDiffEditor,
+       unregisterDiffEditor
+diff --git a/src/renderer/src/components/editor/diff/sections/DiffSectionItem.tsx b/src/renderer/src/components/editor/diff/sections/DiffSectionItem.tsx
+index 04f76025a..f352f786a 100644
+--- a/src/renderer/src/components/editor/diff/sections/DiffSectionItem.tsx
++++ b/src/renderer/src/components/editor/diff/sections/DiffSectionItem.tsx
+@@ -29,6 +29,7 @@ import { DiffSectionSaveConflictBar } from './DiffSectionSaveConflictBar'
+ import { onDiffModelEdit, useDiffModelLineEnding } from '../monaco-view/diff-model-line-ending'
+ import { isEditableDiffSection } from './diff-section-types'
+ import { appStoreActions } from '@/store/actions'
++import { attachJavaNavigationToDiff } from '@/lib/monaco-languages/java-navigation/attach-java-navigation'
+ 
+ export const DiffSectionItem = memo(function DiffSectionItem({
+   section,
+@@ -185,7 +186,8 @@ export const DiffSectionItem = memo(function DiffSectionItem({
+     setSectionHeights
+   })
+ 
+-  const handleMount: DiffOnMount = (editor, _monaco) => {
++  const handleMount: DiffOnMount = (editor, monaco) => {
++    attachJavaNavigationToDiff(monaco, editor, { worktreeId, relativePath: section.path })
+     diffEditorRef.current = editor
+     lineNumberOptionsSubRef.current?.dispose()
+     lineNumberOptionsSubRef.current = applyDiffEditorLineNumberOptions(editor, sideBySide)
+diff --git a/src/renderer/src/components/editor/monaco/use-monaco-editor-mount.ts b/src/renderer/src/components/editor/monaco/use-monaco-editor-mount.ts
+index 34d0d811f..0ab6358d6 100644
+--- a/src/renderer/src/components/editor/monaco/use-monaco-editor-mount.ts
++++ b/src/renderer/src/components/editor/monaco/use-monaco-editor-mount.ts
+@@ -26,6 +26,7 @@ import {
+   requestStaleCacheReload,
+   settleStaleCacheReload
+ } from '../model-lifetime/buffer-text/editor-stale-mount-guard'
++import { attachJavaNavigation } from '@/lib/monaco-languages/java-navigation/attach-java-navigation'
+ 
+ function ignoreCursorLine(): void {}
+ 
+@@ -155,6 +156,10 @@ export function useMonacoEditorMount(params: MonacoEditorMountParams): OnMount {
+       }
+ 
+       setupCopy(editorInstance, monaco, filePath, propsRef)
++      attachJavaNavigation(monaco, editorInstance, {
++        worktreeId,
++        relativePath: propsRef.current.relativePath
++      })
+       unregisterFileSearchSelectionRef.current?.()
+       unregisterFileSearchSelectionRef.current = registerFileSearchSelectedTextProvider(() => {
+         if (!editorInstance.hasTextFocus()) {
+diff --git a/src/renderer/src/i18n/locales/en.json b/src/renderer/src/i18n/locales/en.json
+index 417bf3c5a..e5df92960 100644
+--- a/src/renderer/src/i18n/locales/en.json
++++ b/src/renderer/src/i18n/locales/en.json
+@@ -4652,6 +4652,11 @@
+       },
+       "workspacePorts": {
+         "targetUnavailable": "Workspace ports are unavailable for this execution host."
++      },
++      "monacoLanguages": {
++        "javaNavigation": {
++          "goBack": "Go Back"
++        }
+       }
+     },
+     "hooks": {
+diff --git a/src/renderer/src/lib/editor/monaco/monaco-setup.ts b/src/renderer/src/lib/editor/monaco/monaco-setup.ts
+index b9a3fb0f4..af8b8a0f0 100644
+--- a/src/renderer/src/lib/editor/monaco/monaco-setup.ts
++++ b/src/renderer/src/lib/editor/monaco/monaco-setup.ts
+@@ -18,6 +18,7 @@ import { registerJsonlLanguage } from '../../monaco-languages/register-jsonl'
+ import { registerLeanLanguage } from '../../monaco-languages/register-lean'
+ import { registerMakeLanguage } from '../../monaco-languages/register-make'
+ import { registerMarkdownLanguage } from '../../monaco-languages/register-markdown'
++import { registerJavaNavigation } from '../../monaco-languages/java-navigation/register-java-navigation'
+ import { registerNimLanguage } from '../../monaco-languages/register-nim'
+ import { registerPythonLanguage } from '../../monaco-languages/register-python'
+ import { registerQuartoLanguage } from '../../monaco-languages/register-quarto'
+@@ -121,6 +122,7 @@ runMonacoSetupSteps([
+   ['dotenv language registration', () => registerDotenvLanguage(monaco)],
+   ['Quarto language registration', () => registerQuartoLanguage(monaco)],
+   ['Markdown language registration', () => registerMarkdownLanguage(monaco)],
++  ['Java navigation', () => registerJavaNavigation(monaco)],
+   ['shell Markdown alias registration', () => registerShellMarkdownAliases(monaco)],
+   ['syntax overlays', () => registerSyntaxOverlays(monaco)],
+   ['delayer cancellation guard', installMonacoDelayerCancellationGuard],
+diff --git a/src/renderer/src/lib/editor/navigation/monaco-code-navigation.ts b/src/renderer/src/lib/editor/navigation/monaco-code-navigation.ts
+index c249fca0f..f2f8ca307 100644
+--- a/src/renderer/src/lib/editor/navigation/monaco-code-navigation.ts
++++ b/src/renderer/src/lib/editor/navigation/monaco-code-navigation.ts
+@@ -129,8 +129,9 @@ export function installMonacoCodeNavigation(monaco: typeof Monaco): () => void {
+     }
+   })
+ 
++  // JavaNav: Java definitions come from java-navigation (type-aware); Monaco would merge both lists.
+   const definitionDisposable = monaco.languages.registerDefinitionProvider(
+-    [...SUPPORTED_NAVIGATION_MONACO_LANGUAGES],
++    SUPPORTED_NAVIGATION_MONACO_LANGUAGES.filter((id) => id !== 'java'),
+     {
+       async provideDefinition(model, position, token, context?: { isPreview: boolean }) {
+         if (token.isCancellationRequested || model.getValueLength() > MAX_PARSE_BYTES) {
+diff --git a/src/renderer/src/lib/editor/navigation/monaco-navigation-providers.ts b/src/renderer/src/lib/editor/navigation/monaco-navigation-providers.ts
+index 2d43f0e1f..a6f527075 100644
+--- a/src/renderer/src/lib/editor/navigation/monaco-navigation-providers.ts
++++ b/src/renderer/src/lib/editor/navigation/monaco-navigation-providers.ts
+@@ -86,7 +86,8 @@ export function registerExtraNavigationProviders(
+   monaco: typeof Monaco,
+   deps: RegisterExtraProvidersDeps
+ ): Monaco.IDisposable[] {
+-  const languages = [...SUPPORTED_NAVIGATION_MONACO_LANGUAGES]
++  // JavaNav: Java outline and references come from java-navigation; Monaco would merge both lists.
++  const languages = SUPPORTED_NAVIGATION_MONACO_LANGUAGES.filter((id) => id !== 'java')
+ 
+   const docSymbolDisposable = monaco.languages.registerDocumentSymbolProvider(languages, {
+     async provideDocumentSymbols(model, token) {
+diff --git a/src/renderer/src/lib/monaco-languages/java-navigation/attach-java-navigation.ts b/src/renderer/src/lib/monaco-languages/java-navigation/attach-java-navigation.ts
+new file mode 100644
+index 000000000..9e31ee184
+--- /dev/null
++++ b/src/renderer/src/lib/monaco-languages/java-navigation/attach-java-navigation.ts
+@@ -0,0 +1,61 @@
++import type * as Monaco from 'monaco-editor'
++import { isMacUserAgent } from '@/app-shell/platform/user-agent-platform'
++import { translate } from '@/i18n/i18n'
++import { goBackInJavaNav } from './java-nav-back-stack'
++import { setJavaNavSource } from './java-nav-source'
++
++type MonacoKeys = Pick<typeof Monaco, 'KeyMod' | 'KeyCode' | 'editor'>
++
++/** Hosted review dialogs have no workspace, so they get no navigation. */
++type MaybeWorkspaceFile = { worktreeId?: string; relativePath: string }
++
++/** Tags the editor's model with its workspace file and offers "go back" while it shows Java (Ctrl+- on macOS, where Option+Left is word-left). */
++export function attachJavaNavigation(
++  monaco: MonacoKeys,
++  editor: Monaco.editor.IStandaloneCodeEditor,
++  file: MaybeWorkspaceFile
++): void {
++  const { worktreeId, relativePath } = file
++  if (!worktreeId) {
++    return
++  }
++  let backAction: Monaco.IDisposable | null = null
++  const sync = (): void => {
++    const model = editor.getModel()
++    if (model) {
++      setJavaNavSource(model, { worktreeId, relativePath })
++    }
++    const isJava = model?.getLanguageId() === 'java'
++    if (isJava && !backAction) {
++      const { KeyMod, KeyCode } = monaco
++      backAction = editor.addAction({
++        id: 'orca.javaNav.goBack',
++        label: translate('auto.lib.monacoLanguages.javaNavigation.goBack', 'Go Back'),
++        keybindings: [
++          isMacUserAgent() ? KeyMod.WinCtrl | KeyCode.Minus : KeyMod.Alt | KeyCode.LeftArrow
++        ],
++        precondition: "editorLangId == 'java'",
++        run: (focused) => goBackInJavaNav(focused, monaco)
++      })
++    } else if (!isJava && backAction) {
++      backAction.dispose()
++      backAction = null
++    }
++  }
++  sync()
++  editor.onDidChangeModel(sync)
++  editor.onDidChangeModelLanguage(sync)
++  editor.onDidDispose(() => {
++    backAction?.dispose()
++    backAction = null
++  })
++}
++
++export function attachJavaNavigationToDiff(
++  monaco: MonacoKeys,
++  diffEditor: Monaco.editor.IStandaloneDiffEditor,
++  file: MaybeWorkspaceFile
++): void {
++  attachJavaNavigation(monaco, diffEditor.getOriginalEditor(), file)
++  attachJavaNavigation(monaco, diffEditor.getModifiedEditor(), file)
++}
+diff --git a/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-back-stack.ts b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-back-stack.ts
+new file mode 100644
+index 000000000..6eeebf74d
+--- /dev/null
++++ b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-back-stack.ts
+@@ -0,0 +1,101 @@
++import type * as Monaco from 'monaco-editor'
++import type { editor } from 'monaco-editor'
++import { useAppStore } from '@/store/index'
++import { JAVA_NAV_SCHEME } from './java-nav-destination-models'
++import { scheduleEditorLineReveal } from '@/store/slices/editor/focus/editor-focus-reveal'
++import { detectLanguage } from '../../../../../shared/editor-language/editor-language-detect'
++import { getJavaNavSource, resolveJavaNavTarget, type JavaNavSource } from './java-nav-source'
++
++type BackEntry = {
++  source: JavaNavSource
++  /** URI string of the origin model: both sides of a diff share file and tab, so identity is the model. */
++  modelUri: string
++  /** The tab on screen when the jump started (an editor or a diff). */
++  fileId: string | null
++  line: number
++  column: number
++}
++
++const MAX_ENTRIES = 100
++const entries: BackEntry[] = []
++
++/** Remembers where a jump started; Monaco standalone has no position history. */
++export function pushJavaNavBackEntry(source: editor.ICodeEditor): void {
++  const model = source.getModel()
++  const position = source.getPosition()
++  const origin = model ? getJavaNavSource(model) : undefined
++  // Peek previews (shadow models) and non-Java editors are not jump origins.
++  const isJava = model?.getLanguageId() === 'java' && model.uri.scheme !== JAVA_NAV_SCHEME
++  if (!isJava || !origin || !position) {
++    return
++  }
++  entries.push({
++    source: origin,
++    modelUri: model.uri.toString(),
++    fileId: useAppStore.getState().activeFileId,
++    line: position.lineNumber,
++    column: position.column
++  })
++  if (entries.length > MAX_ENTRIES) {
++    entries.shift()
++  }
++}
++
++/** Returns to the last jump origin, in the editor that shows its model, else by re-activating its tab. */
++export function goBackInJavaNav(
++  current: editor.ICodeEditor,
++  monaco: Pick<typeof Monaco, 'editor'>
++): void {
++  const entry = entries.pop()
++  if (!entry) {
++    return
++  }
++  const state = useAppStore.getState()
++  const tab = entry.fileId ? state.openFiles.find((file) => file.id === entry.fileId) : undefined
++  if (tab && state.activeFileId !== tab.id) {
++    state.setActiveFile(tab.id, tab.worktreeId)
++  }
++  const holdsOrigin = (candidate: editor.ICodeEditor): boolean =>
++    candidate.getModel()?.uri.toString() === entry.modelUri
++  const holder = holdsOrigin(current)
++    ? current
++    : monaco.editor.getEditors().find((candidate) => holdsOrigin(candidate))
++  if (holder) {
++    const position = { lineNumber: entry.line, column: entry.column }
++    holder.setPosition(position)
++    holder.revealPositionInCenterIfOutsideViewport(position)
++    holder.focus()
++    return
++  }
++  if (tab && tab.mode !== 'edit') {
++    // Only plain editors can reveal a line; a diff tab just comes back to the front.
++    return
++  }
++  const target = resolveJavaNavTarget(entry.source)
++  if (!target) {
++    return
++  }
++  const fileId = tab
++    ? tab.id
++    : state.openFile(
++        {
++          filePath: target.filePath,
++          relativePath: target.relativePath,
++          worktreeId: target.worktreeId,
++          runtimeEnvironmentId: null,
++          language: detectLanguage(target.relativePath),
++          mode: 'edit'
++        },
++        { suppressActiveRuntimeFallback: true }
++      )
++  const reveal = (id: string | undefined): void => {
++    if (id) {
++      scheduleEditorLineReveal(useAppStore.getState, target.filePath, entry.line, entry.column, id)
++    }
++  }
++  if (typeof fileId === 'string') {
++    reveal(fileId)
++  } else {
++    void fileId.then(reveal)
++  }
++}
+diff --git a/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-destination-models.ts b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-destination-models.ts
+new file mode 100644
+index 000000000..b899cfda6
+--- /dev/null
++++ b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-destination-models.ts
+@@ -0,0 +1,64 @@
++import type * as Monaco from 'monaco-editor'
++import { joinPath } from '@/lib/path'
++import { setJavaNavSource, type JavaNavTarget } from './java-nav-source'
++
++type MonacoModule = Pick<typeof Monaco, 'editor' | 'Uri'>
++
++export const JAVA_NAV_SCHEME = 'orca-java-nav'
++const MAX_DESTINATION_MODELS = 100
++// Models handed to Monaco moments ago may still be about to open or peek.
++const RECENT_MODEL_MS = 10_000
++
++export type JavaNavDestination = {
++  worktreeId: string
++  relativePath: string
++  filePath: string
++  usedAt: number
++}
++
++const destinationsByUri = new Map<string, JavaNavDestination>()
++
++export function findJavaNavDestination(uri: Monaco.Uri): JavaNavDestination | undefined {
++  return uri.scheme === JAVA_NAV_SCHEME ? destinationsByUri.get(uri.toString()) : undefined
++}
++
++function trimDestinationModels(monaco: MonacoModule): void {
++  // Map iteration order is recency order: entries are re-inserted on every use.
++  for (const key of destinationsByUri.keys()) {
++    if (destinationsByUri.size <= MAX_DESTINATION_MODELS) {
++      return
++    }
++    const model = monaco.editor.getModel(monaco.Uri.parse(key))
++    const recent = Date.now() - (destinationsByUri.get(key)?.usedAt ?? 0) < RECENT_MODEL_MS
++    if (recent || model?.isAttachedToEditor()) {
++      continue
++    }
++    model?.dispose()
++    destinationsByUri.delete(key)
++  }
++}
++
++/** Read-only stand-in for another workspace file: Monaco needs a model for every URI a provider returns. */
++export function ensureJavaNavDestinationModel(
++  monaco: MonacoModule,
++  origin: JavaNavTarget,
++  relativePath: string,
++  text: string
++): Monaco.Uri {
++  const filePath = joinPath(origin.rootPath, relativePath)
++  const uri = monaco.Uri.from({
++    scheme: JAVA_NAV_SCHEME,
++    path: `/${filePath.replaceAll('\\', '/')}`
++  })
++  const key = uri.toString()
++  const model = monaco.editor.getModel(uri) ?? monaco.editor.createModel(text, 'java', uri)
++  if (model.getValue() !== text) {
++    model.setValue(text)
++  }
++  const destination = { worktreeId: origin.worktreeId, relativePath, filePath, usedAt: Date.now() }
++  setJavaNavSource(model, { worktreeId: origin.worktreeId, relativePath })
++  destinationsByUri.delete(key)
++  destinationsByUri.set(key, destination)
++  trimDestinationModels(monaco)
++  return uri
++}
+diff --git a/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-document-symbols.ts b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-document-symbols.ts
+new file mode 100644
+index 000000000..f18a45dde
+--- /dev/null
++++ b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-document-symbols.ts
+@@ -0,0 +1,77 @@
++import type * as Monaco from 'monaco-editor'
++import {
++  listJavaDocumentSymbols,
++  type JavaSymbol,
++  type JavaSymbolKind,
++  type JavaTypeDeclaration
++} from '../../../../../shared/java-nav/java-nav-api'
++
++type MonacoModule = Pick<typeof Monaco, 'languages'>
++
++const MAX_OUTLINE_CHARS = 1_000_000
++
++function symbolKind(monaco: MonacoModule, kind: JavaSymbolKind): Monaco.languages.SymbolKind {
++  const { SymbolKind } = monaco.languages
++  const kinds: Record<JavaSymbolKind, Monaco.languages.SymbolKind> = {
++    class: SymbolKind.Class,
++    interface: SymbolKind.Interface,
++    enum: SymbolKind.Enum,
++    record: SymbolKind.Struct,
++    annotation: SymbolKind.Interface,
++    method: SymbolKind.Method,
++    constructor: SymbolKind.Constructor,
++    field: SymbolKind.Field,
++    'enum-constant': SymbolKind.EnumMember
++  }
++  return kinds[kind]
++}
++
++function toDocumentSymbol(
++  monaco: MonacoModule,
++  symbol: JavaSymbol,
++  children: Monaco.languages.DocumentSymbol[]
++): Monaco.languages.DocumentSymbol {
++  const endLine = Math.max(symbol.endLine, symbol.line)
++  return {
++    name: symbol.name,
++    detail: '',
++    kind: symbolKind(monaco, symbol.kind),
++    tags: [],
++    range: {
++      startLineNumber: symbol.line,
++      startColumn: symbol.column,
++      endLineNumber: endLine,
++      endColumn:
++        endLine === symbol.line ? Math.max(symbol.endColumn, symbol.column) : symbol.endColumn
++    },
++    selectionRange: {
++      startLineNumber: symbol.line,
++      startColumn: symbol.column,
++      endLineNumber: symbol.line,
++      endColumn: symbol.endColumn
++    },
++    children
++  }
++}
++
++function toTypeSymbol(
++  monaco: MonacoModule,
++  type: JavaTypeDeclaration
++): Monaco.languages.DocumentSymbol {
++  const members = type.members.map((member) => toDocumentSymbol(monaco, member, []))
++  const nested = type.nestedTypes.map((inner) => toTypeSymbol(monaco, inner))
++  const children = [...members, ...nested].sort(
++    (a, b) => a.range.startLineNumber - b.range.startLineNumber
++  )
++  return toDocumentSymbol(monaco, type, children)
++}
++
++export function registerJavaDocumentSymbolProvider(monaco: MonacoModule): void {
++  monaco.languages.registerDocumentSymbolProvider('java', {
++    // Also feeds sticky scroll and parses on the UI thread: skip huge files.
++    provideDocumentSymbols: (model) =>
++      model.getValueLength() > MAX_OUTLINE_CHARS
++        ? []
++        : listJavaDocumentSymbols(model.getValue()).map((type) => toTypeSymbol(monaco, type))
++  })
++}
+diff --git a/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-editor-opener.ts b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-editor-opener.ts
+new file mode 100644
+index 000000000..2951881fd
+--- /dev/null
++++ b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-editor-opener.ts
+@@ -0,0 +1,58 @@
++import type * as Monaco from 'monaco-editor'
++import { useAppStore } from '@/store/index'
++import { scheduleEditorLineReveal } from '@/store/slices/editor/focus/editor-focus-reveal'
++import { detectLanguage } from '../../../../../shared/editor-language/editor-language-detect'
++import { pushJavaNavBackEntry } from './java-nav-back-stack'
++import { findJavaNavDestination } from './java-nav-destination-models'
++
++type MonacoModule = Pick<typeof Monaco, 'editor'>
++
++function startOf(where: Monaco.IRange | Monaco.IPosition | undefined): [number, number] {
++  if (!where) {
++    return [1, 1]
++  }
++  return 'startLineNumber' in where
++    ? [where.startLineNumber, where.startColumn]
++    : [where.lineNumber, where.column]
++}
++
++/** Monaco standalone only navigates inside the current model; other files open as workspace tabs. */
++export function registerJavaNavEditorOpener(monaco: MonacoModule): void {
++  monaco.editor.registerEditorOpener({
++    openCodeEditor: (source, resource, selectionOrPosition) => {
++      const destination = findJavaNavDestination(resource)
++      const sourceUri = source.getModel()?.uri
++      if (!destination && sourceUri?.toString() !== resource.toString()) {
++        return false
++      }
++      pushJavaNavBackEntry(source)
++      if (!destination) {
++        // Same file: the default opener reveals it within the editor or diff.
++        return false
++      }
++      const [line, column] = startOf(selectionOrPosition)
++      const fileId = useAppStore.getState().openFile(
++        {
++          filePath: destination.filePath,
++          relativePath: destination.relativePath,
++          worktreeId: destination.worktreeId,
++          runtimeEnvironmentId: null,
++          language: detectLanguage(destination.relativePath),
++          mode: 'edit'
++        },
++        { suppressActiveRuntimeFallback: true }
++      )
++      const reveal = (id: string | undefined): void => {
++        if (id) {
++          scheduleEditorLineReveal(useAppStore.getState, destination.filePath, line, column, id)
++        }
++      }
++      if (typeof fileId === 'string') {
++        reveal(fileId)
++      } else {
++        void fileId.then(reveal)
++      }
++      return true
++    }
++  })
++}
+diff --git a/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-ipc-client.ts b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-ipc-client.ts
+new file mode 100644
+index 000000000..efd78f35f
+--- /dev/null
++++ b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-ipc-client.ts
+@@ -0,0 +1,101 @@
++import type { CancellationToken, editor, Position } from 'monaco-editor'
++import type { JavaNavResult } from '../../../../../shared/java-nav/java-nav-ipc-types'
++import { getJavaNavSource, resolveJavaNavTarget, type JavaNavTarget } from './java-nav-source'
++
++type Kind = 'definition' | 'references'
++type Answer = { target: JavaNavTarget; result: JavaNavResult<unknown> }
++type Shared = {
++  key: string
++  requestToken: string
++  promise: Promise<Answer | null>
++  waiters: number
++  settledAt: number
++}
++
++// Ctrl+hover re-asks for the same word repeatedly; one entry per kind is enough.
++const SHARED_TTL_MS = 3000
++const latest: Partial<Record<Kind, Shared>> = {}
++let nextRequest = 0
++
++function wordKey(model: editor.ITextModel, position: Position): string {
++  const word = model.getWordAtPosition(position)
++  const where = word
++    ? `${position.lineNumber}:${word.startColumn}-${word.endColumn}`
++    : `${position.lineNumber}:${position.column}`
++  return `${model.uri.toString()}@${model.getVersionId()}@${where}`
++}
++
++/** One main-process query for the cursor; null when unsupported (remote, no context), failed or cancelled. */
++export async function queryJavaNav<T>(
++  kind: Kind,
++  model: editor.ITextModel,
++  position: Position,
++  token: CancellationToken
++): Promise<{ target: JavaNavTarget; result: JavaNavResult<T> } | null> {
++  const api = window.api.javaNav
++  const source = getJavaNavSource(model)
++  const target = source ? resolveJavaNavTarget(source) : null
++  if (!api || !target || token.isCancellationRequested) {
++    return null
++  }
++  const key = `${kind}|${wordKey(model, position)}`
++  let entry = latest[kind]
++  if (
++    !entry ||
++    entry.key !== key ||
++    (entry.settledAt && Date.now() - entry.settledAt > SHARED_TTL_MS)
++  ) {
++    const requestToken = `java-nav:${++nextRequest}`
++    const created: Shared = {
++      key,
++      requestToken,
++      waiters: 0,
++      settledAt: 0,
++      promise: Promise.resolve()
++        .then(() =>
++          api[kind]({
++            rootPath: target.rootPath,
++            filePath: target.relativePath,
++            text: model.getValue(),
++            line: position.lineNumber,
++            column: position.column,
++            requestToken
++          })
++        )
++        .then((result): Answer | null => {
++          created.settledAt = Date.now()
++          // Empty answers may come from a partial index or a cancelled request: never reuse them.
++          if (result.locations.length === 0 && latest[kind] === created) {
++            latest[kind] = undefined
++          }
++          return { target, result }
++        })
++        .catch(() => {
++          if (latest[kind] === created) {
++            latest[kind] = undefined
++          }
++          return null
++        })
++    }
++    latest[kind] = created
++    entry = created
++  }
++  const shared = entry
++  shared.waiters++
++  const cancellation = token.onCancellationRequested(() => {
++    if (--shared.waiters === 0 && !shared.settledAt) {
++      if (latest[kind] === shared) {
++        latest[kind] = undefined
++      }
++      api.cancel(shared.requestToken).catch(() => undefined)
++    }
++  })
++  try {
++    const answer = await shared.promise
++    return token.isCancellationRequested || !answer
++      ? null
++      : { target: answer.target, result: answer.result as JavaNavResult<T> }
++  } finally {
++    cancellation.dispose()
++  }
++}
+diff --git a/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-location-providers.ts b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-location-providers.ts
+new file mode 100644
+index 000000000..9b1356cd4
+--- /dev/null
++++ b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-location-providers.ts
+@@ -0,0 +1,55 @@
++import type * as Monaco from 'monaco-editor'
++import type {
++  JavaNavLocation,
++  JavaNavReference,
++  JavaNavResult
++} from '../../../../../shared/java-nav/java-nav-ipc-types'
++import { ensureJavaNavDestinationModel } from './java-nav-destination-models'
++import { queryJavaNav } from './java-nav-ipc-client'
++import type { JavaNavTarget } from './java-nav-source'
++
++type MonacoModule = Pick<typeof Monaco, 'languages' | 'editor' | 'Uri'>
++
++type Hit = {
++  self: boolean
++  relativePath: string
++  filePath: string
++  line: number
++  column: number
++  endColumn: number
++}
++
++function toLocations(
++  monaco: MonacoModule,
++  model: Monaco.editor.ITextModel,
++  target: JavaNavTarget,
++  result: JavaNavResult<Hit>
++): Monaco.languages.Location[] {
++  return result.locations.map((hit) => ({
++    // The source model's own URI makes Monaco reveal inside the same editor or diff.
++    uri: hit.self
++      ? model.uri
++      : ensureJavaNavDestinationModel(monaco, target, hit.relativePath, result.texts[hit.filePath]),
++    range: {
++      startLineNumber: hit.line,
++      startColumn: hit.column,
++      endLineNumber: hit.line,
++      endColumn: hit.endColumn
++    }
++  }))
++}
++
++export function registerJavaLocationProviders(monaco: MonacoModule): void {
++  monaco.languages.registerDefinitionProvider('java', {
++    provideDefinition: async (model, position, token) => {
++      const answer = await queryJavaNav<JavaNavLocation>('definition', model, position, token)
++      return answer ? toLocations(monaco, model, answer.target, answer.result) : []
++    }
++  })
++  monaco.languages.registerReferenceProvider('java', {
++    provideReferences: async (model, position, _context, token) => {
++      const answer = await queryJavaNav<JavaNavReference>('references', model, position, token)
++      return answer ? toLocations(monaco, model, answer.target, answer.result) : []
++    }
++  })
++}
+diff --git a/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-readonly-editors.ts b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-readonly-editors.ts
+new file mode 100644
+index 000000000..653411d0d
+--- /dev/null
++++ b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-readonly-editors.ts
+@@ -0,0 +1,18 @@
++import type * as Monaco from 'monaco-editor'
++import { JAVA_NAV_SCHEME } from './java-nav-destination-models'
++
++/** Peek previews of destination files are shadow models: edits there would silently vanish. */
++export function registerJavaNavReadOnlyEditors(monaco: Pick<typeof Monaco, 'editor'>): void {
++  monaco.editor.onDidCreateEditor((editor) => {
++    let forced = false
++    const sync = (): void => {
++      const isShadow = editor.getModel()?.uri.scheme === JAVA_NAV_SCHEME
++      if (isShadow !== forced) {
++        forced = isShadow
++        editor.updateOptions({ readOnly: isShadow })
++      }
++    }
++    sync()
++    editor.onDidChangeModel(sync)
++  })
++}
+diff --git a/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-source.ts b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-source.ts
+new file mode 100644
+index 000000000..20c8dd1bb
+--- /dev/null
++++ b/src/renderer/src/lib/monaco-languages/java-navigation/java-nav-source.ts
+@@ -0,0 +1,39 @@
++import type { editor } from 'monaco-editor'
++import { useAppStore } from '@/store/index'
++import { resolveWorkspaceDirectory } from '@/lib/workspace/paths/workspace-directory'
++import {
++  buildWorkspaceFileContext,
++  canClientOsOpenWorkspaceFile
++} from '@/runtime/files/workspace-file-host-routing'
++import { joinPath } from '@/lib/path'
++
++/** Which workspace file a Monaco model shows; diff models carry no path in their URI. */
++export type JavaNavSource = { worktreeId: string; relativePath: string }
++
++export type JavaNavTarget = JavaNavSource & { rootPath: string; filePath: string }
++
++const sourcesByModel = new WeakMap<editor.ITextModel, JavaNavSource>()
++
++export function setJavaNavSource(model: editor.ITextModel, source: JavaNavSource): void {
++  sourcesByModel.set(model, source)
++}
++
++export function getJavaNavSource(model: editor.ITextModel): JavaNavSource | undefined {
++  return sourcesByModel.get(model)
++}
++
++export function resolveJavaNavTarget(source: JavaNavSource): JavaNavTarget | null {
++  const rootPath = resolveWorkspaceDirectory(useAppStore.getState(), source.worktreeId)
++  if (!rootPath || !source.relativePath) {
++    return null
++  }
++  try {
++    // ponytail: solo workspaces locales; remoto requiere método runtime-RPC
++    if (!canClientOsOpenWorkspaceFile(buildWorkspaceFileContext(source.worktreeId, rootPath))) {
++      return null
++    }
++  } catch {
++    return null
++  }
++  return { ...source, rootPath, filePath: joinPath(rootPath, source.relativePath) }
++}
+diff --git a/src/renderer/src/lib/monaco-languages/java-navigation/register-java-navigation.ts b/src/renderer/src/lib/monaco-languages/java-navigation/register-java-navigation.ts
+new file mode 100644
+index 000000000..23b976c02
+--- /dev/null
++++ b/src/renderer/src/lib/monaco-languages/java-navigation/register-java-navigation.ts
+@@ -0,0 +1,14 @@
++import type * as Monaco from 'monaco-editor'
++import { registerJavaDocumentSymbolProvider } from './java-nav-document-symbols'
++import { registerJavaNavEditorOpener } from './java-nav-editor-opener'
++import { registerJavaNavReadOnlyEditors } from './java-nav-readonly-editors'
++import { registerJavaLocationProviders } from './java-nav-location-providers'
++
++export function registerJavaNavigation(
++  monaco: Pick<typeof Monaco, 'languages' | 'editor' | 'Uri'>
++): void {
++  registerJavaLocationProviders(monaco)
++  registerJavaDocumentSymbolProvider(monaco)
++  registerJavaNavEditorOpener(monaco)
++  registerJavaNavReadOnlyEditors(monaco)
++}
+diff --git a/src/shared/java-nav/java-cursor-context.ts b/src/shared/java-nav/java-cursor-context.ts
+new file mode 100644
+index 000000000..a9f418ae7
+--- /dev/null
++++ b/src/shared/java-nav/java-cursor-context.ts
+@@ -0,0 +1,218 @@
++import type { JavaToken } from './java-tokenizer'
++
++export type JavaImportCursor = { segments: string[]; index: number; isStatic: boolean }
++
++export type JavaCursorContext = {
++  tokenIndex: number
++  name: string
++  viaDot: boolean
++  viaColons: boolean
++  isCall: boolean
++  arity: number
++  isCtorCall: boolean
++  isAnnotation: boolean
++  importInfo?: JavaImportCursor
++  // Annotation whose element list contains this identifier (`@Column(name = ...)`).
++  annotationElementOf?: { start: number; end: number }
++}
++
++const IDENTIFIER_CHAR = /[\p{L}\p{N}_$]/u
++
++export function javaIdentifierAt(
++  text: string,
++  line: number,
++  column: number
++): { name: string; startColumn: number; endColumn: number } | null {
++  let start = 0
++  for (let l = 1; l < line; l++) {
++    const nl = text.indexOf('\n', start)
++    if (nl === -1) {
++      return null
++    }
++    start = nl + 1
++  }
++  const nl = text.indexOf('\n', start)
++  const lineText = text.slice(start, nl === -1 ? text.length : nl)
++  const at = (k: number): boolean =>
++    k >= 0 && k < lineText.length && IDENTIFIER_CHAR.test(lineText[k])
++  let i = column - 1
++  if (i < 0 || i > lineText.length) {
++    return null
++  }
++  if (!at(i)) {
++    if (!at(i - 1)) {
++      return null
++    }
++    i--
++  }
++  let s = i
++  while (at(s - 1)) {
++    s--
++  }
++  let e = i + 1
++  while (at(e)) {
++    e++
++  }
++  const name = lineText.slice(s, e)
++  return /^\d/.test(name) ? null : { name, startColumn: s + 1, endColumn: e + 1 }
++}
++
++function before(a: JavaToken, line: number, column: number): boolean {
++  return a.line < line || (a.line === line && a.col <= column)
++}
++
++// Identifier token under (or immediately left of) the cursor; -1 inside comments/strings.
++export function tokenIndexAtPosition(tokens: JavaToken[], line: number, column: number): number {
++  let lo = 0
++  let hi = tokens.length - 1
++  let found = -1
++  while (lo <= hi) {
++    const mid = (lo + hi) >> 1
++    if (before(tokens[mid], line, column)) {
++      found = mid
++      lo = mid + 1
++    } else {
++      hi = mid - 1
++    }
++  }
++  for (const k of [found, found - 1]) {
++    const tok = tokens[k]
++    if (tok && tok.kind === 'id' && tok.line === line && column <= tok.col + tok.text.length) {
++      return k
++    }
++  }
++  return -1
++}
++
++export function countCallArguments(tokens: JavaToken[], open: number): number {
++  let depth = 0
++  let commas = 0
++  let any = false
++  for (let i = open; i < tokens.length; i++) {
++    const tok = tokens[i]
++    const x = tok.text
++    if (tok.kind === 'punct') {
++      if (x === '(' || x === '[' || x === '{') {
++        depth++
++      } else if (x === ')' || x === ']' || x === '}') {
++        if (--depth <= 0) {
++          return depth < 0 ? -1 : any ? commas + 1 : 0
++        }
++      } else if (x === ',' && depth === 1) {
++        commas++
++        continue
++      }
++    } else if (x === 'new' && tok.kind === 'id') {
++      i = skipConstructedType(tokens, i + 1) - 1
++    }
++    if (i > open) {
++      any = true
++    }
++  }
++  return -1
++}
++
++function skipConstructedType(tokens: JavaToken[], i: number): number {
++  while (tokens[i]?.kind === 'id' || tokens[i]?.text === '.') {
++    i++
++  }
++  if (tokens[i]?.text !== '<') {
++    return i
++  }
++  let depth = 0
++  for (; i < tokens.length; i++) {
++    const x = tokens[i].text
++    if (x === '<') {
++      depth++
++    } else if (x === '>' && --depth === 0) {
++      return i + 1
++    } else if (x === ';' || x === '(' || x === '{') {
++      break
++    }
++  }
++  return i
++}
++
++function importAround(tokens: JavaToken[], index: number): JavaImportCursor | undefined {
++  let start = index
++  while (
++    start > 0 &&
++    index - start < 40 &&
++    !['import', ';', '{', '}'].includes(tokens[start - 1].text)
++  ) {
++    start--
++  }
++  if (tokens[start - 1]?.text !== 'import') {
++    return undefined
++  }
++  let i = start
++  const isStatic = tokens[i]?.text === 'static'
++  if (isStatic) {
++    i++
++  }
++  const segments: string[] = []
++  let at = -1
++  for (; i < tokens.length; i++) {
++    const tok = tokens[i]
++    if (tok.kind === 'id') {
++      segments.push(tok.text)
++      if (i === index) {
++        at = segments.length - 1
++      }
++    } else if (tok.text !== '.') {
++      break
++    }
++  }
++  return at < 0 ? undefined : { segments, index: at, isStatic }
++}
++
++function annotationOwner(
++  tokens: JavaToken[],
++  index: number
++): { start: number; end: number } | undefined {
++  if (tokens[index - 1]?.text !== '(' && tokens[index - 1]?.text !== ',') {
++    return undefined
++  }
++  let depth = 0
++  for (let k = index - 1; k >= 0 && index - k < 120; k--) {
++    const x = tokens[k].text
++    if (x === ')') {
++      depth++
++    } else if (x === '(' && depth-- === 0) {
++      let start = k - 1
++      while (tokens[start - 1]?.text === '.' && tokens[start - 2]?.kind === 'id') {
++        start -= 2
++      }
++      return tokens[k - 1]?.kind === 'id' && tokens[start - 1]?.text === '@'
++        ? { start, end: k - 1 }
++        : undefined
++    } else if (x === ';' || x === '}') {
++      return undefined
++    }
++  }
++  return undefined
++}
++
++export function describeCursor(tokens: JavaToken[], index: number): JavaCursorContext {
++  const tok = tokens[index]
++  const prev = tokens[index - 1]?.text ?? ''
++  const next = tokens[index + 1]?.text ?? ''
++  let chainStart = index
++  while (tokens[chainStart - 1]?.text === '.' && tokens[chainStart - 2]?.kind === 'id') {
++    chainStart -= 2
++  }
++  const afterNew = tokens[chainStart - 1]?.text === 'new' && tokens[chainStart - 1].kind === 'id'
++  const isCall = next === '('
++  return {
++    tokenIndex: index,
++    name: tok.text,
++    viaDot: prev === '.',
++    viaColons: prev === '::',
++    isCall,
++    arity: isCall ? countCallArguments(tokens, index + 1) : -1,
++    isCtorCall: afterNew && (next === '(' || next === '<'),
++    isAnnotation: prev === '@',
++    importInfo: importAround(tokens, index),
++    annotationElementOf: next === '=' ? annotationOwner(tokens, index) : undefined
++  }
++}
+diff --git a/src/shared/java-nav/java-cursor-scope.ts b/src/shared/java-nav/java-cursor-scope.ts
+new file mode 100644
+index 000000000..289f07383
+--- /dev/null
++++ b/src/shared/java-nav/java-cursor-scope.ts
+@@ -0,0 +1,67 @@
++import type { JavaFileSymbols, JavaSymbol, JavaTypeDeclaration } from './java-declaration-parser'
++import type { JavaToken } from './java-tokenizer'
++import type { JavaTypeRef } from './java-workspace-index'
++
++const startsBefore = (s: JavaSymbol, line: number, column: number): boolean =>
++  s.line < line || (s.line === line && s.column <= column)
++
++// Picks by position, not just line, so two members on one line are told apart.
++export function enclosingScope(
++  file: JavaFileSymbols,
++  line: number,
++  column: number
++): { chain: JavaTypeDeclaration[]; method?: JavaSymbol } {
++  const chain: JavaTypeDeclaration[] = []
++  let list = file.types
++  for (;;) {
++    const next = list.findLast((t) => startsBefore(t, line, column) && line <= t.endLine)
++    if (!next) {
++      break
++    }
++    chain.push(next)
++    list = next.nestedTypes
++  }
++  const method = chain
++    .at(-1)
++    ?.members.findLast(
++      (m) =>
++        (m.kind === 'method' || m.kind === 'constructor') &&
++        startsBefore(m, line, column) &&
++        line <= m.endLine
++    )
++  return { chain, method }
++}
++
++export function findDeclaration(
++  filePath: string,
++  file: JavaFileSymbols,
++  tok: JavaToken
++): { symbol: JavaSymbol; owner: JavaTypeRef } | null {
++  const visit = (
++    decl: JavaTypeDeclaration,
++    parents: JavaTypeDeclaration[]
++  ): ReturnType<typeof findDeclaration> => {
++    const owner: JavaTypeRef = { filePath, file, decl, chain: [...parents, decl] }
++    if (decl.line === tok.line && decl.column === tok.col) {
++      return { symbol: decl, owner }
++    }
++    const member = decl.members.find((m) => m.line === tok.line && m.column === tok.col)
++    if (member) {
++      return { symbol: member, owner }
++    }
++    for (const nested of decl.nestedTypes) {
++      const hit = visit(nested, owner.chain)
++      if (hit) {
++        return hit
++      }
++    }
++    return null
++  }
++  for (const decl of file.types) {
++    const hit = visit(decl, [])
++    if (hit) {
++      return hit
++    }
++  }
++  return null
++}
+diff --git a/src/shared/java-nav/java-declaration-parser.test.ts b/src/shared/java-nav/java-declaration-parser.test.ts
+new file mode 100644
+index 000000000..a2828fdf4
+--- /dev/null
++++ b/src/shared/java-nav/java-declaration-parser.test.ts
+@@ -0,0 +1,92 @@
++import { describe, expect, it } from 'vitest'
++import { parseJavaFile } from './java-declaration-parser'
++
++const SOURCE = `package a.b;
++import java.util.*;
++import static x.Y.z;
++@SuppressWarnings({"a", "b"}) public sealed abstract class Foo<T extends Comparable<T>> extends Bar<T> implements Baz, Qux permits A {
++  int a, b = 2;
++  Map<String, Integer> m = new HashMap<String, Integer>(), n;
++  Runnable r = () -> { int hidden = 1; };
++  Object o = new Object() { void anon() {} };
++  static { String s = "}"; }
++  String tb = """
++     { } "
++     """;
++  public Foo(int a, String... rest) {}
++  public <U> List<U> gen(Map<K, V> x, int[] y) throws IOException { return null; }
++  abstract void ab();
++  record P(int x, String y) { P { } }
++  enum Color { RED(1), GREEN { void f() {} }, BLUE; int v; }
++}
++`
++
++describe('parseJavaFile', () => {
++  const file = parseJavaFile(SOURCE)
++  const foo = file.types[0]
++
++  it('reads package, imports and the type header', () => {
++    expect(file.packageName).toBe('a.b')
++    expect(file.imports).toEqual([
++      { name: 'java.util', isStatic: false, isWildcard: true },
++      { name: 'x.Y.z', isStatic: true, isWildcard: false }
++    ])
++    expect(foo.qualifiedName).toBe('a.b.Foo')
++    expect(foo.superTypes).toEqual(['Bar', 'Baz', 'Qux'])
++    expect(foo).toMatchObject({ line: 4, column: 60, endLine: 18 })
++  })
++
++  it('ignores braces in strings, text blocks, lambdas and anonymous classes', () => {
++    expect(foo.members.map((m) => `${m.kind}:${m.name}:${m.line}`)).toEqual([
++      'field:a:5',
++      'field:b:5',
++      'field:m:6',
++      'field:n:6',
++      'field:r:7',
++      'field:o:8',
++      'field:tb:10',
++      'constructor:Foo:13',
++      'method:gen:14',
++      'method:ab:15'
++    ])
++    expect(foo.members.find((m) => m.name === 'tb')?.endLine).toBe(12)
++  })
++
++  it('records arity, varargs and return types', () => {
++    const ctor = foo.members.find((m) => m.kind === 'constructor')
++    const gen = foo.members.find((m) => m.name === 'gen')
++    expect(ctor).toMatchObject({ paramCount: 2, isVarArgs: true })
++    expect(gen).toMatchObject({ paramCount: 2, typeName: 'List' })
++  })
++
++  it('parses records and enums nested in the type', () => {
++    const [record, color] = foo.nestedTypes
++    expect(record.members.map((m) => `${m.kind}:${m.name}`)).toEqual([
++      'field:x',
++      'field:y',
++      'constructor:P'
++    ])
++    expect(color.members.map((m) => `${m.kind}:${m.name}`)).toEqual([
++      'enum-constant:RED',
++      'enum-constant:GREEN',
++      'enum-constant:BLUE',
++      'field:v'
++    ])
++  })
++
++  it('returns what it recognised for truncated input instead of throwing', () => {
++    const partial = parseJavaFile('package p;\npublic class A {\n  void f(int a) {\n    if (x) {\n')
++    expect(partial.types[0].members.map((m) => m.name)).toEqual(['f'])
++  })
++})
++
++describe('parseJavaFile generic default methods', () => {
++  it('does not invent fields for `default <T>` interface methods', () => {
++    const src =
++      'interface X { default <T> T get(Class<T> c) { return null; } default <T extends Foo> void h(); }'
++    expect(parseJavaFile(src).types[0].members.map((m) => `${m.kind}:${m.name}`)).toEqual([
++      'method:get',
++      'method:h'
++    ])
++  })
++})
+diff --git a/src/shared/java-nav/java-declaration-parser.ts b/src/shared/java-nav/java-declaration-parser.ts
+new file mode 100644
+index 000000000..f7483d87e
+--- /dev/null
++++ b/src/shared/java-nav/java-declaration-parser.ts
+@@ -0,0 +1,276 @@
++import {
++  makeSymbol,
++  type JavaFileSymbols,
++  type JavaSymbolKind,
++  type JavaTypeDeclaration
++} from './java-declaration-types'
++import { MemberParser, typeFields } from './java-member-parser'
++import { tokenizeJava, type JavaToken } from './java-tokenizer'
++
++export type {
++  JavaSymbolKind,
++  JavaSymbol,
++  JavaTypeDeclaration,
++  JavaFileSymbols
++} from './java-declaration-types'
++
++const TYPE_KINDS: Record<string, JavaSymbolKind> = {
++  class: 'class',
++  interface: 'interface',
++  enum: 'enum',
++  record: 'record'
++}
++const MAX_NESTING = 48
++
++class DeclarationParser extends MemberParser {
++  private packageName = ''
++
++  parseFile(): JavaFileSymbols {
++    const out: JavaFileSymbols = { packageName: '', imports: [], types: [] }
++    let i = 0
++    while (i < this.n) {
++      const x = this.text(i)
++      if (x === 'package' && this.isId(i)) {
++        const dotted = this.readDotted(i + 1)
++        this.packageName = out.packageName = dotted.parts.join('.')
++        i = dotted.end
++      } else if (x === 'import' && this.isId(i)) {
++        i++
++        const isStatic = this.text(i) === 'static'
++        if (isStatic) {
++          i++
++        }
++        const dotted = this.readDotted(i)
++        if (dotted.parts.length > 0) {
++          out.imports.push({ name: dotted.parts.join('.'), isStatic, isWildcard: dotted.wildcard })
++        }
++        i = dotted.end
++      } else if (x === ';') {
++        i++
++      } else {
++        const mods = this.parseModifiers(i)
++        if (this.isTypeKeyword(mods.i)) {
++          const res = this.parseType(mods.i, mods.isStatic, '', 0)
++          if (res.decl) {
++            out.types.push(res.decl)
++          }
++          i = res.next
++        } else {
++          i = mods.i > i ? mods.i : i + 1
++        }
++      }
++    }
++    return out
++  }
++
++  private parseType(
++    i: number,
++    isStatic: boolean,
++    container: string,
++    depth: number
++  ): { decl?: JavaTypeDeclaration; next: number } {
++    let kind: JavaSymbolKind
++    if (this.text(i) === '@') {
++      kind = 'annotation'
++      i += 2
++    } else {
++      kind = TYPE_KINDS[this.text(i)]
++      i++
++    }
++    if (!this.isId(i)) {
++      return { next: i }
++    }
++    const nameTok = this.t[i]
++    const rel = container ? `${container}.${nameTok.text}` : nameTok.text
++    const decl: JavaTypeDeclaration = {
++      ...makeSymbol(nameTok, kind, container, nameTok, { isStatic }),
++      qualifiedName: this.packageName ? `${this.packageName}.${rel}` : rel,
++      superTypes: [],
++      members: [],
++      nestedTypes: []
++    }
++    i++
++    if (this.text(i) === '<') {
++      i = this.skipTypeArgs(i)
++    }
++    if (kind === 'record' && this.text(i) === '(') {
++      i = this.parseRecordComponents(i, decl, rel)
++    }
++    while (i < this.n && this.text(i) !== '{') {
++      const x = this.text(i)
++      if (x === 'extends' || x === 'implements' || x === 'permits') {
++        i = this.readTypeList(i + 1, x === 'permits' ? null : decl.superTypes)
++      } else if (x === ';' || x === '}') {
++        break
++      } else {
++        i++
++      }
++    }
++    if (this.text(i) !== '{') {
++      decl.endLine = this.t[Math.min(i, this.n - 1)].line
++      return { decl, next: this.text(i) === ';' ? i + 1 : i }
++    }
++    if (depth >= MAX_NESTING) {
++      return { decl, next: this.skipBalanced(i) }
++    }
++    return { decl, next: this.parseBody(i + 1, decl, rel, depth) }
++  }
++
++  private parseRecordComponents(open: number, decl: JavaTypeDeclaration, rel: string): number {
++    let i = open + 1
++    while (i < this.n && this.text(i) !== ')') {
++      const start = i
++      const mods = this.parseModifiers(i)
++      const ty = this.readType(mods.i)
++      let k = ty ? ty.end : mods.i
++      const varArgs = this.text(k) === '...'
++      if (varArgs) {
++        k++
++      }
++      if (ty && this.isId(k)) {
++        const tok = this.t[k]
++        decl.members.push(
++          makeSymbol(tok, 'field', rel, tok, { ...typeFields(ty), isVarArgs: varArgs })
++        )
++      }
++      while (k < this.n && this.text(k) !== ',' && this.text(k) !== ')') {
++        k = this.isOpener(k) ? this.skipBalanced(k) : k + 1
++      }
++      i = this.text(k) === ',' ? k + 1 : k
++      if (i <= start) {
++        i = start + 1
++      }
++    }
++    return this.text(i) === ')' ? i + 1 : i
++  }
++
++  private parseEnumConstants(i: number, decl: JavaTypeDeclaration, rel: string): number {
++    while (i < this.n) {
++      while (this.text(i) === '@') {
++        i = this.skipAnnotation(i)
++      }
++      if (!this.isId(i)) {
++        if (this.text(i) === ';') {
++          i++
++        }
++        break
++      }
++      const tok = this.t[i]
++      i++
++      if (this.text(i) === '(') {
++        i = this.skipBalanced(i)
++      }
++      if (this.text(i) === '{') {
++        i = this.skipBalanced(i)
++      }
++      decl.members.push(
++        makeSymbol(tok, 'enum-constant', rel, this.t[i - 1], {
++          typeName: decl.name,
++          isStatic: true
++        })
++      )
++      if (this.text(i) === ',') {
++        i++
++      } else {
++        if (this.text(i) === ';') {
++          i++
++        }
++        break
++      }
++    }
++    return i
++  }
++
++  private parseBody(i: number, decl: JavaTypeDeclaration, rel: string, depth: number): number {
++    if (decl.kind === 'enum') {
++      i = this.parseEnumConstants(i, decl, rel)
++    }
++    const inInterface = decl.kind === 'interface' || decl.kind === 'annotation'
++    while (i < this.n) {
++      const x = this.text(i)
++      if (x === '}') {
++        decl.endLine = this.t[i].line
++        return i + 1
++      }
++      if (x === ';') {
++        i++
++      } else if (x === '{') {
++        i = this.skipBalanced(i)
++      } else {
++        const mods = this.parseModifiers(i)
++        i = mods.i
++        if (this.text(i) === '{') {
++          i = this.skipBalanced(i)
++        } else if (this.isTypeKeyword(i)) {
++          const nestedStatic = mods.isStatic || inInterface || decl.kind !== 'class'
++          const res = this.parseType(i, nestedStatic, rel, depth + 1)
++          if (res.decl) {
++            decl.nestedTypes.push(res.decl)
++          }
++          i = res.next
++        } else {
++          if (this.text(i) === '<') {
++            i = this.skipTypeArgs(i)
++          }
++          i = this.parseMember(i, decl, rel, mods.isStatic, inInterface)
++        }
++      }
++    }
++    decl.endLine = this.t[this.n - 1]?.line ?? decl.line
++    return this.n
++  }
++
++  private parseMember(
++    i: number,
++    decl: JavaTypeDeclaration,
++    rel: string,
++    isStatic: boolean,
++    inInterface: boolean
++  ): number {
++    if (!this.isId(i)) {
++      return this.isOpener(i) ? this.skipBalanced(i) : i + 1
++    }
++    if (this.text(i) === decl.name) {
++      if (this.text(i + 1) === '(') {
++        return this.parseCallable(i, decl, rel, 'constructor', undefined, isStatic)
++      }
++      if (decl.kind === 'record' && this.text(i + 1) === '{') {
++        const params = decl.members.filter((m) => m.kind === 'field' && !m.isStatic).length
++        const bodyEnd = this.skipBalanced(i + 1)
++        decl.members.push(
++          makeSymbol(this.t[i], 'constructor', rel, this.t[bodyEnd - 1], { paramCount: params })
++        )
++        return bodyEnd
++      }
++    }
++    const ty = this.readType(i)
++    if (ty && this.isId(ty.end) && this.text(ty.end + 1) === '(') {
++      return this.parseCallable(ty.end, decl, rel, 'method', ty, isStatic)
++    }
++    if (ty && this.isId(ty.end)) {
++      return this.parseFields(ty.end, ty, decl, rel, isStatic || inInterface)
++    }
++    if (this.text(i + 1) === '(') {
++      return this.parseCallable(i, decl, rel, 'method', undefined, isStatic)
++    }
++    return i + 1
++  }
++}
++
++const EMPTY_FILE = (): JavaFileSymbols => ({ packageName: '', imports: [], types: [] })
++
++export function parseJavaTokens(tokens: JavaToken[]): JavaFileSymbols {
++  try {
++    return new DeclarationParser(tokens).parseFile()
++  } catch {
++    return EMPTY_FILE()
++  }
++}
++
++export function parseJavaFile(text: string): JavaFileSymbols {
++  try {
++    return parseJavaTokens(tokenizeJava(text))
++  } catch {
++    return EMPTY_FILE()
++  }
++}
+diff --git a/src/shared/java-nav/java-declaration-types.ts b/src/shared/java-nav/java-declaration-types.ts
+new file mode 100644
+index 000000000..501812128
+--- /dev/null
++++ b/src/shared/java-nav/java-declaration-types.ts
+@@ -0,0 +1,64 @@
++import type { JavaToken } from './java-tokenizer'
++
++export type JavaSymbolKind =
++  | 'class'
++  | 'interface'
++  | 'enum'
++  | 'record'
++  | 'annotation'
++  | 'method'
++  | 'constructor'
++  | 'field'
++  | 'enum-constant'
++
++export type JavaSymbol = {
++  name: string
++  kind: JavaSymbolKind
++  line: number
++  column: number
++  endColumn: number
++  endLine: number
++  containerName: string
++  typeName?: string
++  qualifiedTypeName?: string
++  paramCount?: number
++  isStatic?: boolean
++  isVarArgs?: boolean
++}
++
++export type JavaTypeDeclaration = JavaSymbol & {
++  qualifiedName: string
++  superTypes: string[]
++  members: JavaSymbol[]
++  nestedTypes: JavaTypeDeclaration[]
++}
++
++export type JavaFileSymbols = {
++  packageName: string
++  imports: { name: string; isStatic: boolean; isWildcard: boolean }[]
++  types: JavaTypeDeclaration[]
++}
++
++export function makeSymbol(
++  tok: JavaToken,
++  kind: JavaSymbolKind,
++  containerName: string,
++  endTok: JavaToken,
++  extra: Partial<JavaSymbol> = {}
++): JavaSymbol {
++  const sym: JavaSymbol = {
++    name: tok.text,
++    kind,
++    line: tok.line,
++    column: tok.col,
++    endColumn: tok.col + tok.text.length,
++    endLine: endTok.line,
++    containerName
++  }
++  for (const [key, value] of Object.entries(extra)) {
++    if (value !== undefined && value !== false) {
++      ;(sym as Record<string, unknown>)[key] = value
++    }
++  }
++  return sym
++}
+diff --git a/src/shared/java-nav/java-definition-resolver-regressions.test.ts b/src/shared/java-nav/java-definition-resolver-regressions.test.ts
+new file mode 100644
+index 000000000..c9f244c80
+--- /dev/null
++++ b/src/shared/java-nav/java-definition-resolver-regressions.test.ts
+@@ -0,0 +1,178 @@
++import { describe, expect, it } from 'vitest'
++import { resolveJavaDefinition } from './java-definition-resolver'
++import { JavaWorkspaceIndex } from './java-workspace-index'
++
++// `|` marks the cursor in `current`; other files are indexed as-is.
++function resolveAt(
++  files: Record<string, string>,
++  current: string,
++  filePath = '/w/Main.java',
++  tail = 1
++): string[] {
++  const index = new JavaWorkspaceIndex()
++  for (const [path, text] of Object.entries(files)) {
++    index.setFile(`/w/${path}`, text)
++  }
++  const mark = current.indexOf('|')
++  const before = current.slice(0, mark)
++  const result = resolveJavaDefinition(index, {
++    filePath,
++    text: before + current.slice(mark + 1),
++    line: before.split('\n').length,
++    column: before.length - before.lastIndexOf('\n')
++  })
++  return result.map(
++    (l) => `${l.filePath.split('/').slice(-tail).join('/')}:${l.line}:${l.column}:${l.kind}`
++  )
++}
++
++const resolveWithDirs = (files: Record<string, string>, current: string): string[] =>
++  resolveAt(files, current, '/w/c/Main.java', 2)
++
++describe('receiver resolved to a project type never falls back to unrelated members', () => {
++  const other = { 'Other.java': 'package p;\nclass Other { void save(Object o) {} }' }
++
++  it('returns nothing for a member missing from a repository interface with external supertypes', () => {
++    const files = {
++      ...other,
++      'UserRepository.java':
++        'package p;\ninterface UserRepository extends JpaRepository<User, Long> {}',
++      'User.java': 'package p;\nclass User {}'
++    }
++    const main =
++      'package p;\nclass Main {\n  UserRepository userRepository;\n  void f(User u) { userRepository.sa|ve(u); }\n}'
++    expect(resolveAt(files, main)).toEqual([])
++  })
++
++  it('points Lombok accessors at the backing field', () => {
++    const files = {
++      'Foo.java': 'package p;\n@Data class Foo { private String name; }',
++      'Z.java': 'package p;\nclass Z { String getName() { return ""; } }'
++    }
++    const main = 'package p;\nclass Main { void f(Foo foo) { foo.getNa|me(); } }'
++    expect(resolveAt(files, main)).toEqual(['Foo.java:2:34:field'])
++  })
++
++  it('returns nothing for members of string literals and primitives', () => {
++    const files = { 'Z.java': 'package p;\nclass Z { int length() { return 0; } }' }
++    expect(resolveAt(files, 'package p;\nclass Main { void f() { "x".le|ngth(); } }')).toEqual([])
++    expect(resolveAt(files, 'package p;\nclass Main { void f(int[] a) { a.le|ngth; } }')).toEqual(
++      []
++    )
++  })
++})
++
++describe('override collapsing only applies between related types', () => {
++  it('keeps same-named methods of unrelated types behind an external import', () => {
++    const files = {
++      'a/Result.java': 'package a;\npublic class Result { Object get() { return null; } }',
++      'b/Result.java': 'package b;\npublic class Result { Object get() { return null; } }'
++    }
++    const main = 'package c;\nimport org.ext.Result;\nclass M { void f(Result r) { r.ge|t(); } }'
++    expect(resolveWithDirs(files, main)).toEqual([
++      'a/Result.java:2:30:method',
++      'b/Result.java:2:30:method'
++    ])
++  })
++
++  it('keeps both candidates for wildcard-imported classes with the same name', () => {
++    const files = {
++      'a/Util.java': 'package a;\npublic class Util { public static void go() {} }',
++      'b/Util.java': 'package b;\npublic class Util { public static void go() {} }'
++    }
++    const main = 'package c;\nimport a.*;\nimport b.*;\nclass M { void f() { Util.g|o(); } }'
++    expect(resolveWithDirs(files, main)).toEqual([
++      'a/Util.java:2:40:method',
++      'b/Util.java:2:40:method'
++    ])
++  })
++})
++
++describe('local scopes', () => {
++  it('declares a parenthesis-less lambda parameter even as a call argument', () => {
++    const noise = { 'B.java': 'package p;\nclass B { int x; }' }
++    const main =
++      'package p;\nclass A {\n  void f(java.util.List<String> l) {\n    l.forEach(x -> g(x|));\n  }\n  void g(Object o) {}\n}'
++    expect(resolveAt(noise, main)).toEqual(['Main.java:4:15:field'])
++  })
++
++  it('binds pattern variables in conditions, ternaries and switch cases', () => {
++    const files = {
++      'R.java': 'package p;\nclass R { void close() {} }',
++      'S.java': 'package p;\nclass S { void close() {} }'
++    }
++    const bodies = [
++      'if (o instanceof R r && r.cl|ose()) {}',
++      'int v = o instanceof R r ? r.cl|ose() : 0;',
++      'switch (o) { case R r -> r.cl|ose(); default -> {} }',
++      'switch (o) { case R r when r.cl|ose() == null -> {} default -> {} }'
++    ]
++    for (const body of bodies) {
++      const main = `package p;\nclass Main { void f(Object o) { ${body} } }`
++      expect(resolveAt(files, main)).toEqual(['R.java:2:16:method'])
++    }
++  })
++
++  it('ends loop and resource variables with their statement', () => {
++    const forLoop =
++      'package p;\nclass Main { int i; void f() { for (int i = 0; i < 3; i++) {} i|++; } }'
++    expect(resolveAt({}, forLoop)).toEqual(['Main.java:2:18:field'])
++    const forEach =
++      'package p;\nclass Main { String r; void f(java.util.List<String> xs) { for (String r : xs) {} r|.trim(); } }'
++    expect(resolveAt({}, forEach)).toEqual(['Main.java:2:21:field'])
++    const resource =
++      'package p;\nclass Main { Bar r; void f() throws Exception { try (Bar r = null) {} r|.go(); } }'
++    expect(resolveAt({ 'Bar.java': 'package p;\nclass Bar {}' }, resource)).toEqual([
++      'Main.java:2:18:field'
++    ])
++  })
++
++  it('tells apart two methods on the same line', () => {
++    const main =
++      'package p;\nclass Main { int x; int get(int x) { return x; } void set(int y) { x| = y; } }'
++    expect(resolveAt({}, main)).toEqual(['Main.java:2:18:field'])
++  })
++
++  it('resolves declarations qualified with a package to that exact type', () => {
++    const files = {
++      'a/Foo.java': 'package a;\nclass Foo { void bar() {} }',
++      'b/Foo.java': 'package b;\nclass Foo { void bar() {} }'
++    }
++    const main = 'package c;\nclass M { private b.Foo foo; void f() { foo.ba|r(); } }'
++    expect(resolveWithDirs(files, main)).toEqual(['b/Foo.java:2:18:method'])
++  })
++})
++
++describe('other lookups', () => {
++  it('resolves annotation elements to the annotation type or nothing', () => {
++    const files = { 'Foo.java': 'package p;\n@interface Foo { String bar(); }' }
++    expect(resolveAt(files, 'package p;\n@Foo(ba|r = "1") class C { String bar; }')).toEqual([
++      'Foo.java:2:25:method'
++    ])
++    expect(resolveAt(files, 'package p;\n@Column(na|me = "x") class C { String name; }')).toEqual(
++      []
++    )
++  })
++
++  it('resolves constructors of qualified nested types', () => {
++    const files = { 'B.java': 'package p;\nclass B { static class Inner { Inner(int a) {} } }' }
++    expect(resolveAt(files, 'package p;\nclass M { void f() { new B.Inn|er(1); } }')).toEqual([
++      'B.java:2:32:constructor'
++    ])
++  })
++
++  it('does not resolve bare words in strings to fields or methods', () => {
++    const main = 'package p;\nclass Main { String name; void f() { log("na|me"); } }'
++    expect(resolveAt({}, main)).toEqual([])
++  })
++
++  it('finds the subtype of a type among many same-named types in other packages', () => {
++    const files: Record<string, string> = {}
++    for (let n = 0; n < 40; n++) {
++      files[`p${n}/I.java`] = `package p${n};\ninterface I {}`
++      files[`p${n}/Impl.java`] = `package p${n};\nclass Impl implements I {}`
++    }
++    const main = 'package p7;\ninterface I| {}'
++    expect(resolveAt(files, main, '/w/p7/I.java', 2)).toEqual(['p7/Impl.java:2:7:class'])
++  })
++})
+diff --git a/src/shared/java-nav/java-definition-resolver.test.ts b/src/shared/java-nav/java-definition-resolver.test.ts
+new file mode 100644
+index 000000000..7d3e45ee4
+--- /dev/null
++++ b/src/shared/java-nav/java-definition-resolver.test.ts
+@@ -0,0 +1,257 @@
++import { describe, expect, it } from 'vitest'
++import { JavaWorkspaceIndex } from './java-workspace-index'
++import { listJavaDocumentSymbols, resolveJavaDefinition } from './java-definition-resolver'
++import { javaIdentifierAt } from './java-cursor-context'
++
++const SHAPE = '/w/com/acme/shape/Shape.java'
++const CIRCLE = '/w/com/acme/shape/Circle.java'
++const SQUARE = '/w/com/acme/shape/Square.java'
++const BASE = '/w/com/acme/shape/BaseShape.java'
++const STRINGS = '/w/com/acme/util/Strings.java'
++const COLOR = '/w/com/acme/app/Color.java'
++const MAIN = '/w/com/acme/app/Main.java'
++
++const SOURCES: Record<string, string> = {
++  [SHAPE]: `package com.acme.shape;
++
++public interface Shape {
++    double area();
++    String name(int verbose);
++}
++`,
++  [CIRCLE]: `package com.acme.shape;
++
++public class Circle extends BaseShape implements Shape {
++    private final double radius;
++    public Circle(double radius) { this.radius = radius; }
++    public Circle() { this(1.0); }
++    @Override public double area() { return Math.PI * radius * radius; }
++    public String name(int verbose) { return "circle"; }
++}
++`,
++  [SQUARE]: `package com.acme.shape;
++
++public class Square extends BaseShape implements Shape {
++    public Square(int side) {}
++    public double area() { return 0; }
++    public String name(int verbose) { return "square"; }
++}
++`,
++  [BASE]: `package com.acme.shape;
++
++public abstract class BaseShape {
++    protected int id;
++    public String describe() { return "shape"; }
++    public static class Meta {}
++}
++`,
++  [STRINGS]: `package com.acme.util;
++
++public final class Strings {
++    public static String pad(String s) { return s; }
++    public static String pad(String s, int n) { return s; }
++    public static String join(String... parts) { return ""; }
++}
++`,
++  [COLOR]: `package com.acme.app;
++
++public enum Color {
++    RED(1), GREEN(2) { String hex() { return "g"; } };
++    private final int code;
++    Color(int code) { this.code = code; }
++    String hex() { return "x"; }
++}
++record Point(int x, int y) {}
++`,
++  [MAIN]: `package com.acme.app;
++
++import com.acme.shape.*;
++import com.acme.util.Strings;
++import static com.acme.util.Strings.pad;
++import java.util.List;
++
++public class Main {
++    private final List<Shape> shapes = new java.util.ArrayList<>();
++    private Circle favorite;
++
++    public static void main(String[] args) {
++        Shape s = new Circle(2.0);
++        double a = s.area();
++        String label = pad("x") + pad("y", 4) + Strings.join("a", "b", "c");
++        var sq = new Square(3);
++        sq.describe();
++        for (Shape each : shapes) {
++            each.name(1);
++        }
++        shapes.forEach(x -> x.area());
++        Runnable r = new Runnable() { public void run() { helper(); } };
++        String tb = """
++            { not code } Square
++            """;
++        favorite.area();
++        BaseShape.Meta meta = null;
++        Color c = Color.RED;
++        c.hex();
++        Point p = new Point(1, 2);
++        p.x();
++    }
++
++    static void helper() {}
++    static void helper(int n) {}
++}
++`
++}
++
++function buildIndex(): JavaWorkspaceIndex {
++  const index = new JavaWorkspaceIndex()
++  for (const [path, text] of Object.entries(SOURCES)) {
++    index.setFile(path, text)
++  }
++  return index
++}
++
++// Cursor lands `offset` chars into the nth occurrence of `needle` so the test names the identifier, not coordinates.
++function at(path: string, needle: string, nth = 1, offset = 0, text = SOURCES[path]) {
++  let from = -1
++  for (let i = 0; i < nth; i++) {
++    from = text.indexOf(needle, from + 1)
++  }
++  const before = text.slice(0, from + offset)
++  return {
++    filePath: path,
++    text,
++    line: before.split('\n').length,
++    column: before.length - before.lastIndexOf('\n')
++  }
++}
++
++function where(index: JavaWorkspaceIndex, request: ReturnType<typeof at>) {
++  return resolveJavaDefinition(index, request).map(
++    (l) => `${l.filePath.split('/').pop()}:${l.line}:${l.column}:${l.kind}`
++  )
++}
++
++describe('resolveJavaDefinition', () => {
++  const index = buildIndex()
++
++  it('resolves wildcard-imported types and explicit imports to the exact declaration', () => {
++    expect(where(index, at(MAIN, 'Shape s', 1))).toEqual(['Shape.java:3:18:interface'])
++    expect(where(index, at(MAIN, 'Strings;', 1))).toEqual(['Strings.java:3:20:class'])
++    expect(where(index, at(MAIN, 'pad;', 1))).toEqual([
++      'Strings.java:4:26:method',
++      'Strings.java:5:26:method'
++    ])
++  })
++
++  it('ranks constructors by argument count and falls back to every constructor', () => {
++    expect(where(index, at(MAIN, 'Circle(2.0)', 1))).toEqual([
++      'Circle.java:5:12:constructor',
++      'Circle.java:6:12:constructor'
++    ])
++    expect(where(index, at(CIRCLE, 'this(1.0)', 1))).toEqual([
++      'Circle.java:5:12:constructor',
++      'Circle.java:6:12:constructor'
++    ])
++  })
++
++  it('infers receiver types from declared, var, for-each and field types', () => {
++    expect(where(index, at(MAIN, 'area();', 1))).toEqual(['Shape.java:4:12:method'])
++    expect(where(index, at(MAIN, 'describe', 1))).toEqual(['BaseShape.java:5:19:method'])
++    expect(where(index, at(MAIN, 'name(1)', 1))).toEqual(['Shape.java:5:12:method'])
++    expect(where(index, at(MAIN, 'favorite.area', 1, 9))).toEqual(['Circle.java:7:29:method'])
++  })
++
++  it('goes to the local variable declaration for a local receiver', () => {
++    expect(where(index, at(MAIN, 's.area', 1))).toEqual(['Main.java:13:15:field'])
++  })
++
++  it('uses static imports and varargs, ranking by arity', () => {
++    expect(where(index, at(MAIN, 'pad("y"', 1))).toEqual([
++      'Strings.java:5:26:method',
++      'Strings.java:4:26:method'
++    ])
++    expect(where(index, at(MAIN, 'pad("y", 4)', 1))[0]).toBe('Strings.java:5:26:method')
++    expect(where(index, at(MAIN, 'join(', 1))).toEqual(['Strings.java:6:26:method'])
++  })
++
++  it('falls back to every member with that name when the receiver type is unknown (lambda parameter)', () => {
++    expect(where(index, at(MAIN, 'x.area', 1, 2)).sort()).toEqual([
++      'Circle.java:7:29:method',
++      'Shape.java:4:12:method',
++      'Square.java:5:19:method'
++    ])
++  })
++
++  it('resolves unqualified calls inside anonymous classes by arity and is not fooled by text blocks', () => {
++    expect(where(index, at(MAIN, 'helper();', 1))).toEqual([
++      'Main.java:34:17:method',
++      'Main.java:35:17:method'
++    ])
++    expect(where(index, at(MAIN, 'Square\n', 1))).toEqual(['Square.java:3:14:class'])
++  })
++
++  it('resolves nested types, enum constants, enum methods and record accessors', () => {
++    expect(where(index, at(MAIN, 'Meta meta', 1))).toEqual(['BaseShape.java:6:25:class'])
++    expect(where(index, at(MAIN, 'RED;', 1))).toEqual(['Color.java:4:5:enum-constant'])
++    expect(where(index, at(MAIN, 'hex()', 1))).toEqual(['Color.java:7:12:method'])
++    expect(where(index, at(MAIN, 'p.x()', 1, 2))).toEqual(['Color.java:9:18:field'])
++  })
++
++  it('returns implementations for interface methods and subtypes for types, itself otherwise', () => {
++    expect(where(index, at(SHAPE, 'area', 1)).sort()).toEqual([
++      'Circle.java:7:29:method',
++      'Square.java:5:19:method'
++    ])
++    expect(where(index, at(SHAPE, 'Shape', 1)).sort()).toEqual([
++      'Circle.java:3:14:class',
++      'Square.java:3:14:class'
++    ])
++    expect(where(index, at(STRINGS, 'join', 1))).toEqual(['Strings.java:6:26:method'])
++  })
++
++  it('computes same-file results from request.text without mutating the index', () => {
++    const shifted = `\n\n\n${SOURCES[MAIN]}`
++    expect(where(index, at(MAIN, 'helper();', 1, 0, shifted))).toEqual([
++      'Main.java:37:17:method',
++      'Main.java:38:17:method'
++    ])
++    expect(where(index, at(MAIN, 'helper();', 1))).toEqual([
++      'Main.java:34:17:method',
++      'Main.java:35:17:method'
++    ])
++  })
++
++  it('resolves Javadoc references inside comments', () => {
++    const text = `package com.acme.app;\nimport com.acme.shape.*;\n/** See {@link Circle#area} */\nclass Doc {}\n`
++    const idx = buildIndex()
++    expect(where(idx, at('/w/Doc.java', 'area', 1, 0, text))).toEqual(['Circle.java:7:29:method'])
++  })
++
++  it('never throws on garbage input', () => {
++    expect(
++      resolveJavaDefinition(index, { filePath: MAIN, text: 'class { ((( "', line: 1, column: 3 })
++    ).toEqual([])
++  })
++})
++
++describe('listJavaDocumentSymbols and javaIdentifierAt', () => {
++  it('lists nested types with member kinds', () => {
++    const [color] = listJavaDocumentSymbols(SOURCES[COLOR])
++    expect(color.members.map((m) => `${m.kind}:${m.name}`)).toEqual([
++      'enum-constant:RED',
++      'enum-constant:GREEN',
++      'field:code',
++      'constructor:Color',
++      'method:hex'
++    ])
++  })
++
++  it('finds the identifier around the cursor', () => {
++    expect(javaIdentifierAt('int fooBar = 1;', 1, 7)).toEqual({
++      name: 'fooBar',
++      startColumn: 5,
++      endColumn: 11
++    })
++    expect(javaIdentifierAt('int fooBar = 1;', 1, 12)).toBeNull()
++  })
++})
+diff --git a/src/shared/java-nav/java-definition-resolver.ts b/src/shared/java-nav/java-definition-resolver.ts
+new file mode 100644
+index 000000000..e496d641e
+--- /dev/null
++++ b/src/shared/java-nav/java-definition-resolver.ts
+@@ -0,0 +1,170 @@
++import { describeCursor, tokenIndexAtPosition, type JavaCursorContext } from './java-cursor-context'
++import { enclosingScope, findDeclaration } from './java-cursor-scope'
++import {
++  parseJavaFile,
++  parseJavaTokens,
++  type JavaSymbol,
++  type JavaTypeDeclaration
++} from './java-declaration-parser'
++import {
++  constructorLocations,
++  declarationTargets,
++  memberLocations,
++  toLocation,
++  typeLocations,
++  type JavaLocation
++} from './java-definition-targets'
++import {
++  globalMembers,
++  resolveFromWord,
++  resolveImport,
++  staticImportMembers
++} from './java-name-fallbacks'
++import { finish, isMethod, isValueOrType, resolveQualified } from './java-qualified-resolver'
++import {
++  enclosingRefs,
++  findLocal,
++  resolveTypeChain,
++  typesOfName,
++  unqualifiedMembers,
++  type ResolveContext
++} from './java-resolve-context'
++import { findMembers, relativeName, supertypesOf } from './java-type-lookup'
++import { tokenizeJava } from './java-tokenizer'
++import type { JavaWorkspaceIndex } from './java-workspace-index'
++
++export type { JavaLocation } from './java-definition-targets'
++
++const MAX_RESULTS = 50
++
++const isValue = (s: JavaSymbol): boolean => s.kind === 'field' || s.kind === 'enum-constant'
++
++export function listJavaDocumentSymbols(text: string): JavaTypeDeclaration[] {
++  return parseJavaFile(text).types
++}
++
++// Reads only `index`; the request text is parsed into a private overlay so concurrent calls never share state.
++export function resolveJavaDefinition(
++  index: JavaWorkspaceIndex,
++  request: { filePath: string; text: string; line: number; column: number }
++): JavaLocation[] {
++  try {
++    const seen = new Set<string>()
++    return resolve(index, request)
++      .filter((l) => {
++        const key = `${l.filePath}:${l.line}:${l.column}:${l.kind}`
++        return seen.has(key) ? false : (seen.add(key), true)
++      })
++      .slice(0, MAX_RESULTS)
++  } catch {
++    return []
++  }
++}
++
++function resolve(
++  index: JavaWorkspaceIndex,
++  request: { filePath: string; text: string; line: number; column: number }
++): JavaLocation[] {
++  const { filePath, text, line, column } = request
++  const tokens = tokenizeJava(text)
++  const file = parseJavaTokens(tokens)
++  const view = index.withOverlay(filePath, file)
++  const cursor = tokenIndexAtPosition(tokens, line, column)
++  const at = cursor >= 0 ? tokens[cursor] : { line, col: column }
++  const { chain, method } = enclosingScope(file, at.line, at.col)
++  const scanOwner = method ?? chain.at(-1)
++  const c: ResolveContext = {
++    view,
++    filePath,
++    file,
++    tokens,
++    chain,
++    cursor,
++    scanFrom: scanOwner
++      ? Math.max(tokenIndexAtPosition(tokens, scanOwner.line, scanOwner.column), 0)
++      : 0,
++    scanIgnoreTopLevel: !method
++  }
++  if (cursor < 0) {
++    return resolveFromWord(c, text, line, column)
++  }
++  const tok = tokens[cursor]
++  const declared = findDeclaration(filePath, file, tok)
++  if (declared) {
++    return declarationTargets(view, declared.symbol, declared.owner)
++  }
++  const ctx = describeCursor(tokens, cursor)
++  if (ctx.importInfo) {
++    return resolveImport(c, ctx.importInfo)
++  }
++  if (ctx.annotationElementOf && !ctx.viaDot) {
++    const { start, end } = ctx.annotationElementOf
++    const elements = resolveTypeChain(c, start, end).flatMap((t) => findMembers(view, t, ctx.name))
++    return finish(
++      c,
++      elements.filter((m) => isMethod(m.symbol)),
++      -1
++    )
++  }
++  return ctx.viaDot || ctx.viaColons ? resolveQualified(c, ctx) : resolveUnqualified(c, ctx, method)
++}
++
++function resolveUnqualified(
++  c: ResolveContext,
++  ctx: JavaCursorContext,
++  method?: JavaSymbol
++): JavaLocation[] {
++  const { name } = ctx
++  const refs = enclosingRefs(c)
++  if (name === 'this' || name === 'super') {
++    const targets =
++      name === 'this' ? refs.slice(0, 1) : refs.slice(0, 1).flatMap((r) => supertypesOf(c.view, r))
++    return ctx.isCall ? constructorLocations(targets, ctx.arity) : typeLocations(targets)
++  }
++  if (ctx.isAnnotation) {
++    return typeLocations(typesOfName(c, name))
++  }
++  if (ctx.isCtorCall) {
++    return constructorLocations(typesOfName(c, name), ctx.arity)
++  }
++  if (ctx.isCall) {
++    const hits = unqualifiedMembers(c, name, isMethod)
++    const found = hits.length > 0 ? hits : staticImportMembers(c, name, isMethod)
++    return found.length > 0
++      ? finish(c, found, ctx.arity)
++      : finish(c, globalMembers(c, name, isMethod), ctx.arity, false)
++  }
++  const local = findLocal(c, name)
++  if (local) {
++    const tok = c.tokens[local.tokenIndex]
++    const owner = c.chain.at(-1)
++    const container = [owner ? `${relativeName(owner)}` : '', method?.name ?? '']
++      .filter(Boolean)
++      .join('.')
++    return [
++      toLocation(c.filePath, {
++        name,
++        kind: 'field',
++        line: tok.line,
++        column: tok.col,
++        endColumn: tok.col + name.length,
++        endLine: tok.line,
++        containerName: container
++      })
++    ]
++  }
++  const values = unqualifiedMembers(c, name, isValue)
++  if (values.length > 0) {
++    return memberLocations(values)
++  }
++  const imported = staticImportMembers(c, name, isValueOrType)
++  if (imported.length > 0) {
++    return memberLocations(imported)
++  }
++  const types = typesOfName(c, name)
++  if (types.length > 0) {
++    return typeLocations(types)
++  }
++  const nested = unqualifiedMembers(c, name, isValueOrType)
++  return memberLocations(nested.length > 0 ? nested : globalMembers(c, name, isValueOrType))
++}
+diff --git a/src/shared/java-nav/java-definition-targets.ts b/src/shared/java-nav/java-definition-targets.ts
+new file mode 100644
+index 000000000..448046b74
+--- /dev/null
++++ b/src/shared/java-nav/java-definition-targets.ts
+@@ -0,0 +1,67 @@
++import type { JavaSymbol, JavaSymbolKind } from './java-declaration-parser'
++import { allSubtypes, directSubtypesOf, isTypeSymbol, rankByArity } from './java-type-lookup'
++import type { JavaMemberRef, JavaSymbolLookup, JavaTypeRef } from './java-workspace-index'
++
++export type JavaLocation = {
++  filePath: string
++  line: number
++  column: number
++  endColumn: number
++  name: string
++  kind: JavaSymbolKind
++  containerName: string
++}
++
++export function toLocation(filePath: string, symbol: JavaSymbol): JavaLocation {
++  return {
++    filePath,
++    line: symbol.line,
++    column: symbol.column,
++    endColumn: symbol.endColumn,
++    name: symbol.name,
++    kind: symbol.kind,
++    containerName: symbol.containerName
++  }
++}
++
++export function memberLocations(refs: JavaMemberRef[]): JavaLocation[] {
++  return refs.map((m) => toLocation(m.owner.filePath, m.symbol))
++}
++
++export function typeLocations(refs: JavaTypeRef[]): JavaLocation[] {
++  return refs.map((r) => toLocation(r.filePath, r.decl))
++}
++
++export function constructorLocations(types: JavaTypeRef[], arity: number): JavaLocation[] {
++  return types.flatMap((ref) => {
++    const ctors = ref.decl.members
++      .filter((m) => m.kind === 'constructor')
++      .map((symbol): JavaMemberRef => ({ symbol, owner: ref }))
++    return ctors.length > 0 ? memberLocations(rankByArity(ctors, arity)) : typeLocations([ref])
++  })
++}
++
++// "Go to implementation": overrides in subtypes, or subtypes of a type; the declaration itself when there are none.
++export function declarationTargets(
++  view: JavaSymbolLookup,
++  symbol: JavaSymbol,
++  owner: JavaTypeRef
++): JavaLocation[] {
++  const own = [toLocation(owner.filePath, symbol)]
++  if (isTypeSymbol(symbol)) {
++    const subs = directSubtypesOf(view, owner)
++    return subs.length > 0 ? typeLocations(subs) : own
++  }
++  if (symbol.kind !== 'method' || symbol.isStatic) {
++    return own
++  }
++  const overrides: JavaMemberRef[] = []
++  for (const sub of allSubtypes(view, owner)) {
++    for (const m of sub.decl.members) {
++      if (m.kind === 'method' && m.name === symbol.name && m.paramCount === symbol.paramCount) {
++        overrides.push({ symbol: m, owner: sub })
++      }
++    }
++  }
++  return overrides.length > 0 ? memberLocations(overrides) : own
++}
+diff --git a/src/shared/java-nav/java-expression-types.ts b/src/shared/java-nav/java-expression-types.ts
+new file mode 100644
+index 000000000..daa2fc2e6
+--- /dev/null
++++ b/src/shared/java-nav/java-expression-types.ts
+@@ -0,0 +1,212 @@
++import type { JavaSymbol } from './java-declaration-parser'
++import { countCallArguments } from './java-cursor-context'
++import type { JavaLocalVariable } from './java-local-variables'
++import {
++  chainStartOf,
++  chainText,
++  enclosingRefs,
++  findLocal,
++  matchBack,
++  memberValueTypes,
++  resolveTypeChain,
++  scopeOf,
++  typesOfName,
++  unqualifiedMembers,
++  type ResolveContext
++} from './java-resolve-context'
++import type { JavaToken } from './java-tokenizer'
++import { findMembers, rankByArity, resolveDeclaredType, supertypesOf } from './java-type-lookup'
++import type { JavaMemberRef, JavaTypeRef } from './java-workspace-index'
++
++const MAX_DEPTH = 8
++const NOT_A_CALLEE = new Set([
++  'if',
++  'while',
++  'for',
++  'switch',
++  'catch',
++  'synchronized',
++  'try',
++  'return',
++  'throw'
++])
++function returnTypes(c: ResolveContext, candidates: JavaMemberRef[]): JavaTypeRef[] | null {
++  for (const m of candidates.slice(0, 4)) {
++    const found = resolveDeclaredType(c.view, m.symbol, m.owner)
++    if (found.length > 0) {
++      return found
++    }
++  }
++  return null
++}
++
++function localTypes(
++  c: ResolveContext,
++  local: JavaLocalVariable,
++  depth: number
++): JavaTypeRef[] | null {
++  if (local.typeName && local.typeName !== 'var') {
++    const found = resolveDeclaredType(c.view, local, scopeOf(c))
++    return found.length > 0 ? found : null
++  }
++  if (local.varInitIndex === undefined) {
++    return null
++  }
++  let end = local.varInitIndex
++  let nesting = 0
++  for (; end < c.tokens.length && end - local.varInitIndex < 400; end++) {
++    const x = c.tokens[end].text
++    if (c.tokens[end].kind === 'punct') {
++      if (x === '(' || x === '[' || x === '{') {
++        nesting++
++      } else if (x === ')' || x === ']' || x === '}') {
++        nesting--
++      } else if ((x === ';' || x === ',') && nesting === 0) {
++        break
++      }
++    }
++    if (nesting < 0) {
++      break
++    }
++  }
++  return end - 1 > local.varInitIndex - 1 ? exprTypes(c, end - 1, depth + 1) : null
++}
++
++// Types an expression ending at token `j` evaluates to; null when unknown (JDK, libraries, lambdas).
++export function exprTypes(c: ResolveContext, j: number, depth = 0): JavaTypeRef[] | null {
++  const tok = c.tokens[j]
++  if (!tok || depth > MAX_DEPTH || tok.kind === 'lit') {
++    return null
++  }
++  if (tok.text === ')') {
++    return callOrParenTypes(c, j, depth)
++  }
++  if (tok.text === ']') {
++    const open = matchBack(c.tokens, j)
++    return open > 0 ? exprTypes(c, open - 1, depth + 1) : null
++  }
++  if (tok.kind !== 'id') {
++    return null
++  }
++  if (c.tokens[j - 1]?.text === '.') {
++    const start = chainStartOf(c.tokens, j)
++    if (start >= 0) {
++      const exact = c.view.typesByQualifiedName(chainText(c.tokens, start, j))
++      if (exact.length > 0) {
++        return exact
++      }
++    }
++    const owners = exprTypes(c, j - 2, depth + 1)
++    return owners ? memberValueTypes(c, owners, tok.text) : null
++  }
++  const refs = enclosingRefs(c)
++  if (tok.text === 'this') {
++    return refs.length > 0 ? [refs[0]] : null
++  }
++  if (tok.text === 'super') {
++    const sups = refs.length > 0 ? supertypesOf(c.view, refs[0]) : []
++    return sups.length > 0 ? sups : null
++  }
++  const local = findLocal(c, tok.text)
++  if (local) {
++    return localTypes(c, local, depth)
++  }
++  for (const ref of refs) {
++    const found = memberValueTypes(c, [ref], tok.text)
++    if (found) {
++      return found
++    }
++  }
++  const types = typesOfName(c, tok.text)
++  return types.length > 0 ? types : null
++}
++
++function callOrParenTypes(c: ResolveContext, close: number, depth: number): JavaTypeRef[] | null {
++  const tokens = c.tokens
++  const open = matchBack(tokens, close)
++  if (open < 0) {
++    return null
++  }
++  let nameIdx = open - 1
++  if (tokens[nameIdx]?.text === '>') {
++    let nesting = 0
++    for (; nameIdx >= 0 && open - nameIdx < 60; nameIdx--) {
++      const x = tokens[nameIdx].text
++      if (x === '>') {
++        nesting++
++      } else if (x === '<' && --nesting === 0) {
++        break
++      } else if (x === ';' || x === '(' || x === ')' || x === '{' || x === '}') {
++        return null
++      }
++    }
++    nameIdx--
++  }
++  const nameTok = tokens[nameIdx]
++  if (nameTok?.kind === 'id' && !NOT_A_CALLEE.has(nameTok.text)) {
++    let start = nameIdx
++    while (tokens[start - 1]?.text === '.' && tokens[start - 2]?.kind === 'id') {
++      start -= 2
++    }
++    if (tokens[start - 1]?.text === 'new') {
++      const types = resolveTypeChain(c, start, nameIdx)
++      return types.length > 0 ? types : null
++    }
++    if (nameIdx !== open - 1) {
++      return null
++    }
++    const arity = countCallArguments(tokens, open)
++    const accept = (s: JavaSymbol): boolean => s.kind === 'method'
++    let candidates: JavaMemberRef[]
++    if (tokens[nameIdx - 1]?.text === '.') {
++      const owners = exprTypes(c, nameIdx - 2, depth + 1)
++      if (!owners) {
++        return null
++      }
++      candidates = owners
++        .flatMap((o) => findMembers(c.view, o, nameTok.text))
++        .filter((m) => accept(m.symbol))
++    } else {
++      candidates = unqualifiedMembers(c, nameTok.text, accept)
++    }
++    return returnTypes(c, rankByArity(candidates, arity))
++  }
++  const castEnd = tokens[open + 1]?.text === '(' ? matchForward(tokens, open + 1) : -1
++  if (
++    castEnd > open + 2 &&
++    castEnd < close &&
++    tokens[open + 2].kind === 'id' &&
++    /^[A-Z]/.test(tokens[open + 2].text)
++  ) {
++    const types = resolveTypeChain(
++      c,
++      open + 2,
++      castEnd - 1 - lastSegmentOffset(tokens, open + 2, castEnd - 1)
++    )
++    if (types.length > 0) {
++      return types
++    }
++  }
++  return close - 1 > open ? exprTypes(c, close - 1, depth + 1) : null
++}
++
++function matchForward(tokens: JavaToken[], open: number): number {
++  let depth = 0
++  for (let k = open; k < tokens.length; k++) {
++    if (tokens[k].text === '(') {
++      depth++
++    } else if (tokens[k].text === ')' && --depth === 0) {
++      return k
++    }
++  }
++  return -1
++}
++
++// Cast contents like `Map.Entry<K, V>`: returns how many trailing tokens (generics) follow the dotted name.
++function lastSegmentOffset(tokens: JavaToken[], start: number, end: number): number {
++  let k = start
++  while (k + 2 <= end && tokens[k + 1].text === '.' && tokens[k + 2].kind === 'id') {
++    k += 2
++  }
++  return end - k
++}
+diff --git a/src/shared/java-nav/java-local-variables.ts b/src/shared/java-nav/java-local-variables.ts
+new file mode 100644
+index 000000000..cba8157a1
+--- /dev/null
++++ b/src/shared/java-nav/java-local-variables.ts
+@@ -0,0 +1,289 @@
++import { skipTypeArguments } from './java-type-arguments'
++import type { JavaToken } from './java-tokenizer'
++
++export type JavaLocalVariable = {
++  name: string
++  tokenIndex: number
++  typeName?: string
++  qualifiedTypeName?: string
++  // Last token index where the name is still in scope (loop headers, resources, lambdas).
++  endIndex?: number
++  // Token index right after `=` when declared with `var`, so the type can be inferred from it.
++  varInitIndex?: number
++}
++
++const NOT_A_TYPE = new Set([
++  'return',
++  'new',
++  'throw',
++  'else',
++  'case',
++  'assert',
++  'yield',
++  'import',
++  'package',
++  'extends',
++  'implements',
++  'instanceof',
++  'goto',
++  'do',
++  'break',
++  'continue',
++  'this',
++  'super',
++  'true',
++  'false',
++  'null',
++  'if',
++  'while',
++  'for',
++  'switch',
++  'try',
++  'catch',
++  'finally',
++  'synchronized',
++  'class',
++  'interface',
++  'enum',
++  'static',
++  'public',
++  'private',
++  'protected',
++  'throws',
++  'default',
++  'abstract',
++  'native',
++  'transient',
++  'volatile',
++  'strictfp',
++  'void'
++])
++
++function isName(tokens: JavaToken[], i: number): boolean {
++  return tokens[i]?.kind === 'id' && !NOT_A_TYPE.has(tokens[i].text)
++}
++
++function text(tokens: JavaToken[], i: number): string {
++  return tokens[i]?.text ?? ''
++}
++
++const OPENERS = new Set(['(', '[', '{'])
++const CLOSERS = new Set([')', ']', '}'])
++const DECLARATOR_END = new Set(['=', ';', ',', ':', ')', '[', '&', '|', '?', '->', 'when'])
++const SCOPED_HEADERS = new Set(['for', 'try', 'catch'])
++
++function matchForward(tokens: JavaToken[], open: number): number {
++  let depth = 0
++  for (let k = open; k < tokens.length; k++) {
++    const tok = tokens[k]
++    if (tok.kind !== 'punct') {
++      continue
++    }
++    if (OPENERS.has(tok.text)) {
++      depth++
++    } else if (CLOSERS.has(tok.text) && --depth === 0) {
++      return k
++    }
++  }
++  return tokens.length
++}
++
++// End of the statement or expression that starts at `k`; stops at an unmatched closer or `;`/`,`.
++function scopeEnd(tokens: JavaToken[], k: number, stopAtComma: boolean): number {
++  if (text(tokens, k) === '{') {
++    return matchForward(tokens, k)
++  }
++  let depth = 0
++  for (; k < tokens.length; k++) {
++    const x = tokens[k].text
++    if (tokens[k].kind !== 'punct') {
++      continue
++    }
++    if (OPENERS.has(x)) {
++      depth++
++    } else if (CLOSERS.has(x)) {
++      if (depth === 0) {
++        return k
++      }
++      depth--
++    } else if (depth === 0 && (x === ';' || (stopAtComma && x === ','))) {
++      return k
++    }
++  }
++  return tokens.length
++}
++
++type Declared = { nameIndex: number; typeName: string; qualified: string }
++
++// Recognises `Type name` followed by a declarator terminator; false positives only cost an extra candidate.
++function declarationAt(tokens: JavaToken[], i: number): Declared | null {
++  if (!isName(tokens, i) || text(tokens, i - 1) === '.') {
++    return null
++  }
++  let typeName = tokens[i].text
++  let qualified = typeName
++  let j = i + 1
++  const dotted = (): void => {
++    while (text(tokens, j) === '.' && isName(tokens, j + 1)) {
++      typeName = tokens[j + 1].text
++      qualified += `.${typeName}`
++      j += 2
++    }
++  }
++  dotted()
++  if (text(tokens, j) === '<') {
++    const args = skipTypeArguments(tokens, j)
++    if (!args.closed) {
++      return null
++    }
++    j = args.end
++    dotted()
++  }
++  while (text(tokens, j) === '[' && text(tokens, j + 1) === ']') {
++    j += 2
++  }
++  if (text(tokens, j) === '...') {
++    j++
++  }
++  if (!isName(tokens, j) || !DECLARATOR_END.has(text(tokens, j + 1))) {
++    return null
++  }
++  return { nameIndex: j, typeName, qualified }
++}
++
++function extraDeclarators(tokens: JavaToken[], from: number): number[] {
++  const found: number[] = []
++  let depth = 0
++  for (let k = from; k < tokens.length; k++) {
++    const x = tokens[k].text
++    if (x === '(' || x === '{' || x === '[') {
++      depth++
++    } else if (x === ')' || x === '}' || x === ']') {
++      if (--depth < 0) {
++        break
++      }
++    } else if (x === ';' && depth === 0) {
++      break
++    } else if (
++      x === ',' &&
++      depth === 0 &&
++      isName(tokens, k + 1) &&
++      ['=', ',', ';', ':'].includes(text(tokens, k + 2))
++    ) {
++      found.push(k + 1)
++    }
++  }
++  return found
++}
++
++// Declarations from `from` up to `cursor` whose enclosing block and own scope are still open at the cursor.
++export function findVisibleLocals(
++  tokens: JavaToken[],
++  from: number,
++  cursor: number,
++  options: { ignoreTopLevel?: boolean } = {}
++): JavaLocalVariable[] {
++  const stack = [0]
++  let nextBlock = 1
++  let header: { close: number; end: number } | null = null
++  const all: (JavaLocalVariable & { block: number })[] = []
++  const add = (
++    nameIndex: number,
++    typeName: string | undefined,
++    qualified?: string,
++    endIndex?: number
++  ): void => {
++    const local: JavaLocalVariable & { block: number } = {
++      name: tokens[nameIndex].text,
++      tokenIndex: nameIndex,
++      typeName,
++      block: stack.at(-1)!
++    }
++    if (qualified && qualified !== typeName) {
++      local.qualifiedTypeName = qualified
++    }
++    if (typeName === 'var' && text(tokens, nameIndex + 1) === '=') {
++      local.varInitIndex = nameIndex + 2
++    }
++    local.endIndex = endIndex ?? (header && nameIndex < header.close ? header.end : undefined)
++    all.push(local)
++  }
++  const last = Math.min(cursor, tokens.length - 1)
++  for (let i = Math.max(from, 0); i <= last; i++) {
++    const tok = tokens[i]
++    if (tok.kind === 'punct') {
++      if (tok.text === '{') {
++        stack.push(nextBlock++)
++      } else if (tok.text === '}' && stack.length > 1) {
++        stack.pop()
++      } else if (tok.text === '->') {
++        const end = scopeEnd(tokens, i + 1, true)
++        for (const k of lambdaParameterIndexes(tokens, i)) {
++          add(k, undefined, undefined, end)
++        }
++      }
++      continue
++    }
++    if (SCOPED_HEADERS.has(tok.text) && text(tokens, i + 1) === '(') {
++      const close = matchForward(tokens, i + 1)
++      header = { close, end: scopeEnd(tokens, close + 1, false) }
++    }
++    const decl = declarationAt(tokens, i)
++    if (decl && decl.nameIndex <= last) {
++      add(decl.nameIndex, decl.typeName, decl.qualified)
++      const after = text(tokens, decl.nameIndex + 1)
++      if (after === '=' || after === ',' || after === ';') {
++        for (const k of extraDeclarators(tokens, decl.nameIndex + 1)) {
++          if (k <= last) {
++            add(k, decl.typeName, decl.qualified)
++          }
++        }
++      }
++      i = decl.nameIndex
++    }
++  }
++  const open = new Set(stack)
++  return all.filter(
++    (l) =>
++      open.has(l.block) &&
++      (l.endIndex === undefined || cursor <= l.endIndex) &&
++      !(options.ignoreTopLevel && l.block === 0)
++  )
++}
++
++function lambdaParameterIndexes(tokens: JavaToken[], arrow: number): number[] {
++  if (isName(tokens, arrow - 1)) {
++    const before = tokens[arrow - 2]
++    if (
++      (before?.kind === 'id' && isName(tokens, arrow - 2)) ||
++      before?.text === '>' ||
++      before?.text === ']'
++    ) {
++      return []
++    }
++    let first = arrow - 1
++    while (text(tokens, first - 1) === ',' && isName(tokens, first - 2)) {
++      first -= 2
++    }
++    return text(tokens, first - 1) === 'case' || text(tokens, arrow - 2) === '.' ? [] : [arrow - 1]
++  }
++  if (text(tokens, arrow - 1) !== ')') {
++    return []
++  }
++  const names: number[] = []
++  for (let k = arrow - 2; k >= 0; k--) {
++    if (tokens[k].text === '(') {
++      return names
++    }
++    if (
++      isName(tokens, k) &&
++      (text(tokens, k - 1) === '(' || text(tokens, k - 1) === ',') &&
++      [',', ')'].includes(text(tokens, k + 1))
++    ) {
++      names.push(k)
++    } else if (tokens[k].kind === 'id' && !isName(tokens, k)) {
++      return []
++    }
++  }
++  return []
++}
+diff --git a/src/shared/java-nav/java-member-parser.ts b/src/shared/java-nav/java-member-parser.ts
+new file mode 100644
+index 000000000..47ef7a816
+--- /dev/null
++++ b/src/shared/java-nav/java-member-parser.ts
+@@ -0,0 +1,114 @@
++import { makeSymbol, type JavaTypeDeclaration } from './java-declaration-types'
++import { TokenCursor } from './java-token-cursor'
++import type { JavaToken } from './java-tokenizer'
++
++export type DeclaredType = { name: string; qualified: string }
++
++export function typeFields(type: DeclaredType | undefined): {
++  typeName?: string
++  qualifiedTypeName?: string
++} {
++  return {
++    typeName: type?.name,
++    qualifiedTypeName: type && type.qualified !== type.name ? type.qualified : undefined
++  }
++}
++
++export class MemberParser extends TokenCursor {
++  protected parseCallable(
++    nameIdx: number,
++    decl: JavaTypeDeclaration,
++    rel: string,
++    kind: 'method' | 'constructor',
++    type: DeclaredType | undefined,
++    isStatic: boolean
++  ): number {
++    const params = this.countParams(nameIdx + 1)
++    let i = params.end
++    while (this.text(i) === '[' && this.text(i + 1) === ']') {
++      i += 2
++    }
++    if (this.text(i) === 'throws' || this.text(i) === 'default') {
++      while (i < this.n && this.text(i) !== '{' && this.text(i) !== ';' && this.text(i) !== '}') {
++        i = this.text(i) === '(' || this.text(i) === '[' ? this.skipBalanced(i) : i + 1
++      }
++    }
++    let endTok = this.t[Math.max(i - 1, 0)]
++    if (this.text(i) === '{') {
++      i = this.skipBalanced(i)
++      endTok = this.t[i - 1]
++    } else if (this.text(i) === ';') {
++      endTok = this.t[i]
++      i++
++    }
++    decl.members.push(
++      makeSymbol(this.t[nameIdx], kind, rel, endTok, {
++        ...typeFields(type),
++        paramCount: params.count,
++        isStatic,
++        isVarArgs: params.varArgs
++      })
++    )
++    return Math.max(i, nameIdx + 1)
++  }
++
++  protected parseFields(
++    nameIdx: number,
++    type: DeclaredType,
++    decl: JavaTypeDeclaration,
++    rel: string,
++    isStatic: boolean
++  ): number {
++    const pending: JavaToken[] = []
++    let i = nameIdx
++    while (this.isId(i)) {
++      pending.push(this.t[i])
++      i++
++      while (this.text(i) === '[' && this.text(i + 1) === ']') {
++        i += 2
++      }
++      if (this.text(i) === '=') {
++        i = this.skipInitializer(i + 1)
++      }
++      if (this.text(i) !== ',') {
++        break
++      }
++      i++
++    }
++    const endTok = this.text(i) === ';' ? this.t[i] : this.t[Math.max(i - 1, 0)]
++    for (const tok of pending) {
++      decl.members.push(makeSymbol(tok, 'field', rel, endTok, { ...typeFields(type), isStatic }))
++    }
++    return this.text(i) === ';' ? i + 1 : Math.max(i, nameIdx + 1)
++  }
++
++  private skipInitializer(i: number): number {
++    while (i < this.n) {
++      const x = this.text(i)
++      if (this.isOpener(i)) {
++        i = this.skipBalanced(i)
++        continue
++      }
++      if (x === ';' || x === '}') {
++        return i
++      }
++      if (x === ',' && this.looksLikeDeclarator(i + 1)) {
++        return i
++      }
++      i++
++    }
++    return i
++  }
++
++  private looksLikeDeclarator(i: number): boolean {
++    if (!this.isId(i)) {
++      return false
++    }
++    i++
++    while (this.text(i) === '[' && this.text(i + 1) === ']') {
++      i += 2
++    }
++    const x = this.text(i)
++    return x === '=' || x === ',' || x === ';'
++  }
++}
+diff --git a/src/shared/java-nav/java-name-fallbacks.ts b/src/shared/java-nav/java-name-fallbacks.ts
+new file mode 100644
+index 000000000..b387429a3
+--- /dev/null
++++ b/src/shared/java-nav/java-name-fallbacks.ts
+@@ -0,0 +1,109 @@
++import { javaIdentifierAt, type JavaImportCursor } from './java-cursor-context'
++import type { JavaSymbol } from './java-declaration-parser'
++import { memberLocations, typeLocations, type JavaLocation } from './java-definition-targets'
++import {
++  resolveTypeNames,
++  typesOfName,
++  unqualifiedMembers,
++  type ResolveContext
++} from './java-resolve-context'
++import { dropOverridden, findMembers } from './java-type-lookup'
++import type { JavaMemberRef, JavaTypeRef } from './java-workspace-index'
++
++export function nearFirst<T extends { filePath: string }>(
++  c: ResolveContext,
++  items: T[],
++  pkg: (item: T) => string
++): T[] {
++  const rank = (item: T): number =>
++    item.filePath === c.filePath ? 0 : pkg(item) === c.file.packageName ? 1 : 2
++  return items
++    .map((item, i) => ({ item, i }))
++    .sort((a, b) => rank(a.item) - rank(b.item) || a.i - b.i)
++    .map((x) => x.item)
++}
++
++export function globalMembers(
++  c: ResolveContext,
++  name: string,
++  accept: (s: JavaSymbol) => boolean
++): JavaMemberRef[] {
++  const hits = c.view.membersByName(name).filter((m) => accept(m.symbol))
++  return nearFirst(
++    c,
++    hits.map((m) => ({ ...m, filePath: m.owner.filePath })),
++    (m) => m.owner.file.packageName
++  )
++}
++
++export function globalTypes(c: ResolveContext, name: string): JavaTypeRef[] {
++  return nearFirst(c, c.view.typesBySimpleName(name), (r) => r.file.packageName)
++}
++
++export function staticImportMembers(
++  c: ResolveContext,
++  name: string,
++  accept: (s: JavaSymbol) => boolean
++): JavaMemberRef[] {
++  const out: JavaMemberRef[] = []
++  for (const imp of c.file.imports) {
++    if (!imp.isStatic || (!imp.isWildcard && !imp.name.endsWith(`.${name}`))) {
++      continue
++    }
++    const owner = imp.isWildcard ? imp.name : imp.name.slice(0, imp.name.lastIndexOf('.'))
++    for (const type of c.view.typesByQualifiedName(owner)) {
++      out.push(...findMembers(c.view, type, name).filter((m) => accept(m.symbol)))
++    }
++  }
++  return out
++}
++
++export function resolveImport(c: ResolveContext, info: JavaImportCursor): JavaLocation[] {
++  const name = info.segments[info.index]
++  const isLast = info.index === info.segments.length - 1
++  const prefix = info.segments.slice(0, info.index + 1).join('.')
++  if (!info.isStatic || !isLast) {
++    const exact = c.view.typesByQualifiedName(prefix)
++    if (exact.length > 0) {
++      return typeLocations(exact)
++    }
++  }
++  if (info.isStatic && isLast) {
++    const owners = c.view.typesByQualifiedName(info.segments.slice(0, -1).join('.'))
++    const hits = owners.flatMap((o) => findMembers(c.view, o, name))
++    if (hits.length > 0) {
++      return memberLocations(hits)
++    }
++  }
++  return isLast ? typeLocations(globalTypes(c, name)) : []
++}
++
++// Comments/strings only resolve type names and `Type#member`; bare words must not jump to unrelated fields or methods.
++export function resolveFromWord(
++  c: ResolveContext,
++  text: string,
++  line: number,
++  column: number
++): JavaLocation[] {
++  const word = javaIdentifierAt(text, line, column)
++  if (!word) {
++    return []
++  }
++  const lineText = text.split('\n', line)[line - 1] ?? ''
++  const before = lineText.slice(0, word.startColumn - 1)
++  const receiver = /([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*[#.]$/.exec(before)
++  if (receiver) {
++    const owners = resolveTypeNames(c, receiver[1].split('.'))
++    const hits = owners.flatMap((o) => findMembers(c.view, o, word.name))
++    return memberLocations(dropOverridden(c.view, hits))
++  }
++  if (before.trimEnd().endsWith('#')) {
++    return memberLocations(
++      dropOverridden(
++        c.view,
++        unqualifiedMembers(c, word.name, () => true)
++      )
++    )
++  }
++  return typeLocations(typesOfName(c, word.name))
++}
+diff --git a/src/shared/java-nav/java-nav-api.ts b/src/shared/java-nav/java-nav-api.ts
+new file mode 100644
+index 000000000..a35cd3cbc
+--- /dev/null
++++ b/src/shared/java-nav/java-nav-api.ts
+@@ -0,0 +1,11 @@
++export { parseJavaFile } from './java-declaration-parser'
++export type {
++  JavaSymbolKind,
++  JavaSymbol,
++  JavaTypeDeclaration,
++  JavaFileSymbols
++} from './java-declaration-parser'
++export { JavaWorkspaceIndex } from './java-workspace-index'
++export { resolveJavaDefinition, listJavaDocumentSymbols } from './java-definition-resolver'
++export type { JavaLocation } from './java-definition-targets'
++export { javaIdentifierAt } from './java-cursor-context'
+diff --git a/src/shared/java-nav/java-nav-ipc-types.ts b/src/shared/java-nav/java-nav-ipc-types.ts
+new file mode 100644
+index 000000000..1d2ea71af
+--- /dev/null
++++ b/src/shared/java-nav/java-nav-ipc-types.ts
+@@ -0,0 +1,41 @@
++import type { JavaLocation } from './java-definition-targets'
++
++export type JavaNavQuery = {
++  rootPath: string
++  /** Absolute, or relative to rootPath. */
++  filePath: string
++  /** Current buffer text, overlaid on the indexed copy of the file. */
++  text: string
++  line: number
++  column: number
++  requestToken?: string
++}
++
++export type JavaNavLocation = JavaLocation & {
++  /** Posix-separated path under rootPath. */
++  relativePath: string
++  /** The file of the query itself: the renderer answers with the source model's own URI. */
++  self: boolean
++}
++
++export type JavaNavReference = {
++  filePath: string
++  relativePath: string
++  self: boolean
++  line: number
++  column: number
++  endColumn: number
++}
++
++export type JavaNavResult<T> = {
++  locations: T[]
++  /** Disk text of every non-self destination file, keyed by JavaNavLocation.filePath. */
++  texts: Record<string, string>
++  truncated?: boolean
++}
++
++export type JavaNavApi = {
++  definition: (query: JavaNavQuery) => Promise<JavaNavResult<JavaNavLocation>>
++  references: (query: JavaNavQuery) => Promise<JavaNavResult<JavaNavReference>>
++  cancel: (requestToken: string) => Promise<void>
++}
+diff --git a/src/shared/java-nav/java-qualified-resolver.ts b/src/shared/java-nav/java-qualified-resolver.ts
+new file mode 100644
+index 000000000..73c343266
+--- /dev/null
++++ b/src/shared/java-nav/java-qualified-resolver.ts
+@@ -0,0 +1,127 @@
++import type { JavaCursorContext } from './java-cursor-context'
++import type { JavaSymbol, JavaTypeDeclaration } from './java-declaration-parser'
++import {
++  constructorLocations,
++  memberLocations,
++  typeLocations,
++  type JavaLocation
++} from './java-definition-targets'
++import { exprTypes } from './java-expression-types'
++import { globalMembers, globalTypes } from './java-name-fallbacks'
++import {
++  chainStartOf,
++  chainText,
++  findLocal,
++  unqualifiedMembers,
++  type ResolveContext
++} from './java-resolve-context'
++import {
++  dropOverridden,
++  findMembers,
++  isTypeSymbol,
++  nestedRef,
++  rankByArity
++} from './java-type-lookup'
++import type { JavaMemberRef, JavaTypeRef } from './java-workspace-index'
++
++const PRIMITIVES = new Set(['int', 'long', 'short', 'byte', 'char', 'boolean', 'float', 'double'])
++
++export const isMethod = (s: JavaSymbol): boolean => s.kind === 'method'
++export const isValueOrType = (s: JavaSymbol): boolean =>
++  s.kind !== 'method' && s.kind !== 'constructor'
++
++export function finish(
++  c: ResolveContext,
++  hits: JavaMemberRef[],
++  arity: number,
++  collapse = true
++): JavaLocation[] {
++  return memberLocations(rankByArity(collapse ? dropOverridden(c.view, hits) : hits, arity))
++}
++
++function wantedKind(ctx: JavaCursorContext): (s: JavaSymbol) => boolean {
++  if (ctx.isCtorCall) {
++    return isTypeSymbol
++  }
++  return ctx.isCall || ctx.viaColons ? isMethod : isValueOrType
++}
++
++// Lombok-style `getX()`/`isX()`/`setX()` and record accessors point at the backing field.
++function backingFields(c: ResolveContext, owners: JavaTypeRef[], name: string): JavaMemberRef[] {
++  const accessor = /^(?:get|is|set)([A-Z].*)$/.exec(name)
++  const lombok = accessor ? accessor[1][0].toLowerCase() + accessor[1].slice(1) : ''
++  return owners.flatMap((o) =>
++    [o.decl.kind === 'record' ? name : '', lombok]
++      .filter(Boolean)
++      .flatMap((field) => findMembers(c.view, o, field))
++      .filter((m) => m.symbol.kind === 'field')
++  )
++}
++
++function isPrimitiveOrLiteralReceiver(
++  c: ResolveContext,
++  j: number,
++  ctx: JavaCursorContext
++): boolean {
++  const tok = c.tokens[j]
++  if (!tok) {
++    return false
++  }
++  if (tok.kind === 'lit' || (ctx.name === 'length' && !ctx.isCall)) {
++    return true
++  }
++  if (tok.kind !== 'id' || c.tokens[j - 1]?.text === '.') {
++    return false
++  }
++  const local = findLocal(c, tok.text)
++  const declared = local ?? unqualifiedMembers(c, tok.text, (s) => s.kind === 'field')[0]?.symbol
++  return !!declared?.typeName && PRIMITIVES.has(declared.typeName)
++}
++
++function knownOwnerMembers(
++  c: ResolveContext,
++  ctx: JavaCursorContext,
++  owners: JavaTypeRef[]
++): JavaLocation[] {
++  const hits = owners
++    .flatMap((o) => findMembers(c.view, o, ctx.name))
++    .filter((m) => wantedKind(ctx)(m.symbol))
++  if (hits.length === 0) {
++    return ctx.isCall && !ctx.isCtorCall ? memberLocations(backingFields(c, owners, ctx.name)) : []
++  }
++  if (ctx.isCtorCall) {
++    const types = hits.map((m) => nestedRef(m.owner, m.symbol as JavaTypeDeclaration))
++    return constructorLocations(types, ctx.arity)
++  }
++  return finish(c, hits, ctx.arity)
++}
++
++// A receiver resolved to a project type never falls back to same-named members elsewhere.
++export function resolveQualified(c: ResolveContext, ctx: JavaCursorContext): JavaLocation[] {
++  const i = ctx.tokenIndex
++  if (ctx.viaDot && (!ctx.isCall || ctx.isCtorCall)) {
++    const start = chainStartOf(c.tokens, i)
++    const exact = start >= 0 ? c.view.typesByQualifiedName(chainText(c.tokens, start, i)) : []
++    if (exact.length > 0) {
++      return ctx.isCtorCall ? constructorLocations(exact, ctx.arity) : typeLocations(exact)
++    }
++  }
++  const owners = exprTypes(c, i - 2)
++  if (ctx.name === 'new' && ctx.viaColons) {
++    return constructorLocations(owners ?? [], -1)
++  }
++  if (owners && owners.length > 0) {
++    return knownOwnerMembers(c, ctx, owners)
++  }
++  if (isPrimitiveOrLiteralReceiver(c, i - 2, ctx)) {
++    return []
++  }
++  if (ctx.isCtorCall) {
++    return constructorLocations(globalTypes(c, ctx.name), ctx.arity)
++  }
++  const fallback = globalMembers(c, ctx.name, wantedKind(ctx))
++  if (fallback.length > 0) {
++    return finish(c, fallback, ctx.arity, false)
++  }
++  return ctx.isCall ? [] : typeLocations(globalTypes(c, ctx.name))
++}
+diff --git a/src/shared/java-nav/java-resolve-context.ts b/src/shared/java-nav/java-resolve-context.ts
+new file mode 100644
+index 000000000..814c96bec
+--- /dev/null
++++ b/src/shared/java-nav/java-resolve-context.ts
+@@ -0,0 +1,149 @@
++import type { JavaFileSymbols, JavaSymbol, JavaTypeDeclaration } from './java-declaration-parser'
++import { findVisibleLocals, type JavaLocalVariable } from './java-local-variables'
++import type { JavaToken } from './java-tokenizer'
++import {
++  findMembers,
++  isTypeSymbol,
++  nestedRef,
++  resolveDeclaredType,
++  resolveTypeName,
++  type TypeScopeContext
++} from './java-type-lookup'
++import type { JavaMemberRef, JavaSymbolLookup, JavaTypeRef } from './java-workspace-index'
++
++export type ResolveContext = {
++  view: JavaSymbolLookup
++  filePath: string
++  file: JavaFileSymbols
++  tokens: JavaToken[]
++  chain: JavaTypeDeclaration[]
++  cursor: number
++  scanFrom: number
++  scanIgnoreTopLevel: boolean
++  locals?: JavaLocalVariable[]
++}
++
++const CLOSERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' }
++
++export function scopeOf(c: ResolveContext): TypeScopeContext {
++  return { filePath: c.filePath, file: c.file, chain: c.chain }
++}
++
++export function enclosingRefs(c: ResolveContext): JavaTypeRef[] {
++  const refs: JavaTypeRef[] = []
++  for (let k = c.chain.length; k > 0; k--) {
++    refs.push({
++      filePath: c.filePath,
++      file: c.file,
++      decl: c.chain[k - 1],
++      chain: c.chain.slice(0, k)
++    })
++  }
++  return refs
++}
++
++export function findLocal(c: ResolveContext, name: string): JavaLocalVariable | undefined {
++  if (c.cursor < 0) {
++    return undefined
++  }
++  c.locals ??= findVisibleLocals(c.tokens, c.scanFrom, c.cursor, {
++    ignoreTopLevel: c.scanIgnoreTopLevel
++  })
++  for (let k = c.locals.length - 1; k >= 0; k--) {
++    if (c.locals[k].name === name) {
++      return c.locals[k]
++    }
++  }
++  return undefined
++}
++
++// Members visible by simple name from the cursor: innermost type first, each level including inherited ones.
++export function unqualifiedMembers(
++  c: ResolveContext,
++  name: string,
++  accept: (symbol: JavaSymbol) => boolean
++): JavaMemberRef[] {
++  for (const ref of enclosingRefs(c)) {
++    const hits = findMembers(c.view, ref, name).filter((m) => accept(m.symbol))
++    if (hits.length > 0) {
++      return hits
++    }
++  }
++  return []
++}
++
++export function matchBack(tokens: JavaToken[], close: number): number {
++  const open = CLOSERS[tokens[close].text]
++  let depth = 0
++  for (let k = close; k >= 0; k--) {
++    const x = tokens[k]
++    if (x.kind !== 'punct') {
++      continue
++    }
++    if (x.text === tokens[close].text) {
++      depth++
++    } else if (x.text === open && --depth === 0) {
++      return k
++    }
++  }
++  return -1
++}
++
++export function chainStartOf(tokens: JavaToken[], j: number): number {
++  let start = j
++  while (tokens[start - 1]?.text === '.' && tokens[start - 2]?.kind === 'id') {
++    start -= 2
++  }
++  return tokens[start - 1]?.text === '.' ? -1 : start
++}
++
++export function chainText(tokens: JavaToken[], start: number, end: number): string {
++  const parts: string[] = []
++  for (let k = start; k <= end; k += 2) {
++    parts.push(tokens[k].text)
++  }
++  return parts.join('.')
++}
++
++export function typesOfName(c: ResolveContext, name: string): JavaTypeRef[] {
++  return resolveTypeName(c.view, name, scopeOf(c))
++}
++
++export function resolveTypeChain(c: ResolveContext, start: number, end: number): JavaTypeRef[] {
++  return resolveTypeNames(c, chainText(c.tokens, start, end).split('.'))
++}
++
++export function resolveTypeNames(c: ResolveContext, names: string[]): JavaTypeRef[] {
++  if (names.length > 1) {
++    const exact = c.view.typesByQualifiedName(names.join('.'))
++    if (exact.length > 0) {
++      return exact
++    }
++  }
++  let types = typesOfName(c, names[0])
++  for (const name of names.slice(1)) {
++    types = memberValueTypes(c, types, name) ?? []
++  }
++  return types.length > 0 ? types : typesOfName(c, names.at(-1)!)
++}
++
++export function memberValueTypes(
++  c: ResolveContext,
++  owners: JavaTypeRef[],
++  name: string
++): JavaTypeRef[] | null {
++  const out: JavaTypeRef[] = []
++  for (const owner of owners) {
++    for (const m of findMembers(c.view, owner, name)) {
++      if (isTypeSymbol(m.symbol)) {
++        out.push(nestedRef(m.owner, m.symbol as JavaTypeDeclaration))
++      } else if (
++        (m.symbol.kind === 'field' || m.symbol.kind === 'enum-constant') &&
++        m.symbol.typeName
++      ) {
++        out.push(...resolveDeclaredType(c.view, m.symbol, m.owner))
++      }
++    }
++  }
++  return out.length > 0 ? [...new Set(out)] : null
++}
+diff --git a/src/shared/java-nav/java-token-cursor.ts b/src/shared/java-nav/java-token-cursor.ts
+new file mode 100644
+index 000000000..565915852
+--- /dev/null
++++ b/src/shared/java-nav/java-token-cursor.ts
+@@ -0,0 +1,215 @@
++import { skipTypeArguments } from './java-type-arguments'
++import type { JavaToken } from './java-tokenizer'
++
++const MODIFIERS = new Set([
++  'public',
++  'private',
++  'protected',
++  'static',
++  'final',
++  'abstract',
++  'native',
++  'synchronized',
++  'transient',
++  'volatile',
++  'strictfp',
++  'default',
++  'sealed'
++])
++
++export class TokenCursor {
++  protected readonly t: JavaToken[]
++  protected readonly n: number
++
++  constructor(tokens: JavaToken[]) {
++    this.t = tokens
++    this.n = tokens.length
++  }
++
++  protected text(i: number): string {
++    return i >= 0 && i < this.n ? this.t[i].text : ''
++  }
++
++  protected isId(i: number): boolean {
++    return i >= 0 && i < this.n && this.t[i].kind === 'id'
++  }
++
++  protected isOpener(i: number): boolean {
++    const x = this.text(i)
++    return this.t[i]?.kind === 'punct' && (x === '(' || x === '[' || x === '{')
++  }
++
++  protected readDotted(i: number): { parts: string[]; wildcard: boolean; end: number } {
++    const parts: string[] = []
++    let wildcard = false
++    let expectName = true
++    for (; i < this.n; i++) {
++      if (expectName) {
++        if (this.isId(i)) {
++          parts.push(this.text(i))
++        } else if (this.text(i) === '*') {
++          wildcard = true
++        } else {
++          break
++        }
++        expectName = false
++      } else if (this.text(i) === '.') {
++        expectName = true
++      } else {
++        break
++      }
++    }
++    return { parts, wildcard, end: this.text(i) === ';' ? i + 1 : i }
++  }
++
++  protected skipBalanced(i: number): number {
++    const open = this.text(i)
++    const close = open === '{' ? '}' : open === '(' ? ')' : ']'
++    let depth = 0
++    for (; i < this.n; i++) {
++      const x = this.t[i]
++      if (x.kind !== 'punct') {
++        continue
++      }
++      if (x.text === open) {
++        depth++
++      } else if (x.text === close && --depth === 0) {
++        return i + 1
++      }
++    }
++    return this.n
++  }
++
++  protected skipTypeArgs(i: number): number {
++    return skipTypeArguments(this.t, i).end
++  }
++
++  protected skipAnnotation(i: number): number {
++    i++
++    if (this.isId(i)) {
++      i++
++    }
++    while (this.text(i) === '.' && this.isId(i + 1)) {
++      i += 2
++    }
++    return this.text(i) === '(' ? this.skipBalanced(i) : i
++  }
++
++  protected parseModifiers(i: number): { i: number; isStatic: boolean } {
++    let isStatic = false
++    for (;;) {
++      const x = this.text(i)
++      if (x === '@' && this.text(i + 1) !== 'interface') {
++        i = this.skipAnnotation(i)
++      } else if (x === 'non' && this.text(i + 1) === '-' && this.text(i + 2) === 'sealed') {
++        i += 3
++      } else if (this.isId(i) && MODIFIERS.has(x)) {
++        if (
++          (x === 'sealed' || x === 'default') &&
++          !this.isId(i + 1) &&
++          this.text(i + 1) !== '@' &&
++          this.text(i + 1) !== '<'
++        ) {
++          break
++        }
++        isStatic ||= x === 'static'
++        i++
++      } else {
++        break
++      }
++    }
++    return { i, isStatic }
++  }
++
++  protected isTypeKeyword(i: number): boolean {
++    const x = this.text(i)
++    if (x === '@') {
++      return this.text(i + 1) === 'interface' && this.isId(i + 2)
++    }
++    if (!this.isId(i)) {
++      return false
++    }
++    if (x === 'class' || x === 'interface' || x === 'enum') {
++      return this.isId(i + 1)
++    }
++    return (
++      x === 'record' && this.isId(i + 1) && (this.text(i + 2) === '(' || this.text(i + 2) === '<')
++    )
++  }
++
++  protected readType(i: number): { end: number; name: string; qualified: string } | null {
++    if (!this.isId(i)) {
++      return null
++    }
++    let name = this.text(i)
++    let qualified = name
++    i++
++    for (;;) {
++      if (this.text(i) === '<') {
++        i = this.skipTypeArgs(i)
++      }
++      if (this.text(i) === '.' && this.isId(i + 1)) {
++        name = this.text(i + 1)
++        qualified += `.${name}`
++        i += 2
++      } else {
++        break
++      }
++    }
++    while (this.text(i) === '[' && this.text(i + 1) === ']') {
++      i += 2
++    }
++    return { end: i, name, qualified }
++  }
++
++  protected readTypeList(i: number, into: string[] | null): number {
++    while (this.isId(i)) {
++      const ty = this.readType(i)
++      if (!ty) {
++        break
++      }
++      into?.push(ty.name)
++      i = ty.end
++      if (this.text(i) !== ',') {
++        break
++      }
++      i++
++    }
++    return i
++  }
++
++  protected countParams(open: number): { count: number; varArgs: boolean; end: number } {
++    let depth = 0
++    let angle = 0
++    let commas = 0
++    let any = false
++    let varArgs = false
++    let i = open
++    for (; i < this.n; i++) {
++      const x = this.text(i)
++      if (x === '(') {
++        depth++
++      } else if (x === ')') {
++        if (--depth === 0) {
++          break
++        }
++      } else if ((x === '{' || x === ';') && depth === 1) {
++        return { count: any ? commas + 1 : 0, varArgs, end: i }
++      } else if (depth === 1) {
++        if (x === '<') {
++          angle++
++        } else if (x === '>') {
++          angle = Math.max(0, angle - 1)
++        } else if (x === ',' && angle === 0) {
++          commas++
++        } else if (x === '...') {
++          varArgs = true
++        }
++      }
++      if (depth >= 1 && i > open && x !== ',') {
++        any = true
++      }
++    }
++    return { count: any ? commas + 1 : 0, varArgs, end: Math.min(i + 1, this.n) }
++  }
++}
+diff --git a/src/shared/java-nav/java-tokenizer.ts b/src/shared/java-nav/java-tokenizer.ts
+new file mode 100644
+index 000000000..a36bcc4ad
+--- /dev/null
++++ b/src/shared/java-nav/java-tokenizer.ts
+@@ -0,0 +1,132 @@
++export type JavaToken = {
++  kind: 'id' | 'punct' | 'lit'
++  text: string
++  start: number
++  end: number
++  line: number
++  col: number
++}
++
++function isIdentifierStart(c: number): boolean {
++  return (
++    (c >= 97 && c <= 122) ||
++    (c >= 65 && c <= 90) ||
++    c === 95 ||
++    c === 36 ||
++    (c > 127 && /\p{L}/u.test(String.fromCharCode(c)))
++  )
++}
++
++function isIdentifierPart(c: number): boolean {
++  return (
++    isIdentifierStart(c) ||
++    (c >= 48 && c <= 57) ||
++    (c > 127 && /\p{N}/u.test(String.fromCharCode(c)))
++  )
++}
++
++// Never throws and never re-scans: comments, strings, chars and text blocks become one lit token or nothing.
++export function tokenizeJava(text: string): JavaToken[] {
++  const tokens: JavaToken[] = []
++  const n = text.length
++  let i = 0
++  let line = 1
++  let lineStart = 0
++
++  const countLines = (from: number, to: number): void => {
++    for (let k = text.indexOf('\n', from); k !== -1 && k < to; k = text.indexOf('\n', k + 1)) {
++      line++
++      lineStart = k + 1
++    }
++  }
++  const push = (kind: JavaToken['kind'], start: number, end: number, value: string): void => {
++    tokens.push({ kind, text: value, start, end, line, col: start - lineStart + 1 })
++  }
++
++  while (i < n) {
++    const c = text.charCodeAt(i)
++    if (c === 10) {
++      line++
++      lineStart = i + 1
++      i++
++      continue
++    }
++    if (c <= 32 || c === 0xfeff) {
++      i++
++      continue
++    }
++    if (c === 47) {
++      const d = text.charCodeAt(i + 1)
++      if (d === 47) {
++        while (i < n && text.charCodeAt(i) !== 10) {
++          i++
++        }
++        continue
++      }
++      if (d === 42) {
++        const close = text.indexOf('*/', i + 2)
++        const end = close === -1 ? n : close + 2
++        countLines(i, end)
++        i = end
++        continue
++      }
++    }
++    if (c === 34 || c === 39) {
++      let j = i + 1
++      if (c === 34 && text.startsWith('"""', i)) {
++        j = i + 3
++        while (j < n && !text.startsWith('"""', j)) {
++          j += text.charCodeAt(j) === 92 ? 2 : 1
++        }
++        j = Math.min(j + 3, n)
++      } else {
++        while (j < n) {
++          const ch = text.charCodeAt(j)
++          if (ch === 10) {
++            break
++          }
++          j += ch === 92 && text.charCodeAt(j + 1) !== 10 ? 2 : 1
++          if (ch === c) {
++            break
++          }
++        }
++        j = Math.min(j, n)
++      }
++      push('lit', i, j, text[i])
++      countLines(i, j)
++      i = j
++      continue
++    }
++    if (isIdentifierStart(c)) {
++      let j = i + 1
++      while (j < n && isIdentifierPart(text.charCodeAt(j))) {
++        j++
++      }
++      push('id', i, j, text.slice(i, j))
++      i = j
++      continue
++    }
++    if (c >= 48 && c <= 57) {
++      let j = i + 1
++      for (;;) {
++        const ch = text.charCodeAt(j)
++        if (
++          isIdentifierPart(ch) ||
++          (ch === 46 && text.charCodeAt(j + 1) >= 48 && text.charCodeAt(j + 1) <= 57)
++        ) {
++          j++
++        } else {
++          break
++        }
++      }
++      push('lit', i, j, text.slice(i, j))
++      i = j
++      continue
++    }
++    const two = text.substr(i, 2)
++    const len = two === '::' || two === '->' ? 2 : text.startsWith('...', i) ? 3 : 1
++    push('punct', i, i + len, text.substr(i, len))
++    i += len
++  }
++  return tokens
++}
+diff --git a/src/shared/java-nav/java-type-arguments.ts b/src/shared/java-nav/java-type-arguments.ts
+new file mode 100644
+index 000000000..7cae15446
+--- /dev/null
++++ b/src/shared/java-nav/java-type-arguments.ts
+@@ -0,0 +1,42 @@
++import type { JavaToken } from './java-tokenizer'
++
++const MAX_TYPE_ARGUMENT_TOKENS = 64
++const NOT_IN_TYPE_ARGUMENTS = new Set([
++  ';',
++  '{',
++  '}',
++  '(',
++  ')',
++  '=',
++  '+',
++  '-',
++  '*',
++  '/',
++  '%',
++  '!',
++  '~',
++  '|',
++  '^',
++  ':'
++])
++
++// Bounded so `a<b&&a<b&&...` cannot make every `<` rescan the rest of the file.
++export function skipTypeArguments(
++  tokens: JavaToken[],
++  start: number
++): { end: number; closed: boolean } {
++  let depth = 0
++  const limit = Math.min(tokens.length, start + MAX_TYPE_ARGUMENT_TOKENS)
++  for (let i = start; i < limit; i++) {
++    const tok = tokens[i]
++    if (tok.kind === 'lit' || (tok.kind === 'punct' && NOT_IN_TYPE_ARGUMENTS.has(tok.text))) {
++      return { end: i, closed: false }
++    }
++    if (tok.text === '<') {
++      depth++
++    } else if (tok.text === '>' && --depth === 0) {
++      return { end: i + 1, closed: true }
++    }
++  }
++  return { end: limit, closed: false }
++}
+diff --git a/src/shared/java-nav/java-type-lookup.ts b/src/shared/java-nav/java-type-lookup.ts
+new file mode 100644
+index 000000000..b037def81
+--- /dev/null
++++ b/src/shared/java-nav/java-type-lookup.ts
+@@ -0,0 +1,262 @@
++import type { JavaFileSymbols, JavaSymbol, JavaTypeDeclaration } from './java-declaration-parser'
++import type { JavaMemberRef, JavaSymbolLookup, JavaTypeRef } from './java-workspace-index'
++
++export type TypeScopeContext = {
++  filePath: string
++  file: JavaFileSymbols
++  chain: JavaTypeDeclaration[]
++}
++
++const MAX_SUPERTYPES_PER_NAME = 6
++
++export function relativeName(decl: JavaTypeDeclaration): string {
++  return decl.containerName ? `${decl.containerName}.${decl.name}` : decl.name
++}
++
++export function nestedRef(owner: JavaTypeRef, nested: JavaTypeDeclaration): JavaTypeRef {
++  return {
++    filePath: owner.filePath,
++    file: owner.file,
++    decl: nested,
++    chain: [...owner.chain, nested]
++  }
++}
++
++function typesInFile(ctx: TypeScopeContext, name: string): JavaTypeRef[] {
++  const found: JavaTypeRef[] = []
++  const visit = (decl: JavaTypeDeclaration, parents: JavaTypeDeclaration[]): void => {
++    const chain = [...parents, decl]
++    if (decl.name === name) {
++      found.push({ filePath: ctx.filePath, file: ctx.file, decl, chain })
++    }
++    for (const nested of decl.nestedTypes) {
++      visit(nested, chain)
++    }
++  }
++  for (const decl of ctx.file.types) {
++    visit(decl, [])
++  }
++  const sharedDepth = (ref: JavaTypeRef): number => {
++    let depth = 0
++    while (depth < ref.chain.length - 1 && ctx.chain[depth] === ref.chain[depth]) {
++      depth++
++    }
++    return depth
++  }
++  return found.sort((a, b) => sharedDepth(b) - sharedDepth(a))
++}
++
++function typeKey(ref: JavaTypeRef): string {
++  return `${ref.filePath}#${ref.decl.qualifiedName}`
++}
++
++// Resolves a simple type name as the compiler would from `ctx`, falling back to any type with that name.
++export function resolveTypeName(
++  view: JavaSymbolLookup,
++  name: string,
++  ctx: TypeScopeContext,
++  options: { deep?: boolean; exclude?: JavaTypeDeclaration } = {}
++): JavaTypeRef[] {
++  const keep = (refs: JavaTypeRef[]): JavaTypeRef[] =>
++    refs.filter((r) => r.decl !== options.exclude)
++  const explicit = (): JavaTypeRef[] =>
++    ctx.file.imports
++      .filter((imp) => !imp.isWildcard && !imp.isStatic && imp.name.endsWith(`.${name}`))
++      .flatMap((imp) => view.typesByQualifiedName(imp.name))
++  const samePackage = (): JavaTypeRef[] => view.typesInPackage(ctx.file.packageName, name)
++  const wildcard = (): JavaTypeRef[] =>
++    ctx.file.imports
++      .filter((imp) => imp.isWildcard)
++      .flatMap((imp) => view.typesByQualifiedName(`${imp.name}.${name}`))
++  const inherited = (): JavaTypeRef[] => {
++    if (options.deep === false) {
++      return []
++    }
++    for (let depth = ctx.chain.length; depth > 0; depth--) {
++      const owner: JavaTypeRef = {
++        filePath: ctx.filePath,
++        file: ctx.file,
++        decl: ctx.chain[depth - 1],
++        chain: ctx.chain.slice(0, depth)
++      }
++      for (const sup of supertypesOf(view, owner)) {
++        const hit = findMembers(view, sup, name).filter((m) => isTypeSymbol(m.symbol))
++        if (hit.length > 0) {
++          return hit.map((m) => nestedRef(m.owner, m.symbol as JavaTypeDeclaration))
++        }
++      }
++    }
++    return []
++  }
++  const stages = [
++    () => typesInFile(ctx, name),
++    explicit,
++    samePackage,
++    wildcard,
++    inherited,
++    () => view.typesBySimpleName(name)
++  ]
++  for (const stage of stages) {
++    const hit = keep(stage())
++    if (hit.length > 0) {
++      return hit
++    }
++  }
++  return []
++}
++
++export function isTypeSymbol(symbol: JavaSymbol): boolean {
++  return (
++    symbol.kind === 'class' ||
++    symbol.kind === 'interface' ||
++    symbol.kind === 'enum' ||
++    symbol.kind === 'record' ||
++    symbol.kind === 'annotation'
++  )
++}
++
++export function supertypesOf(view: JavaSymbolLookup, ref: JavaTypeRef): JavaTypeRef[] {
++  const out: JavaTypeRef[] = []
++  for (const name of ref.decl.superTypes) {
++    out.push(
++      ...resolveTypeName(view, name, ref, { deep: false, exclude: ref.decl }).slice(
++        0,
++        MAX_SUPERTYPES_PER_NAME
++      )
++    )
++  }
++  return out
++}
++
++// Own members first, then inherited ones; `visited` guards against cyclic hierarchies.
++export function findMembers(
++  view: JavaSymbolLookup,
++  ref: JavaTypeRef,
++  name: string,
++  visited = new Set<string>()
++): JavaMemberRef[] {
++  const key = typeKey(ref)
++  if (visited.has(key)) {
++    return []
++  }
++  visited.add(key)
++  const out: JavaMemberRef[] = []
++  for (const symbol of ref.decl.members) {
++    if (symbol.name === name) {
++      out.push({ symbol, owner: ref })
++    }
++  }
++  for (const nested of ref.decl.nestedTypes) {
++    if (nested.name === name) {
++      out.push({ symbol: nested, owner: ref })
++    }
++  }
++  for (const sup of supertypesOf(view, ref)) {
++    out.push(...findMembers(view, sup, name, visited))
++  }
++  return out
++}
++
++export function allSubtypes(view: JavaSymbolLookup, ref: JavaTypeRef, limit = 200): JavaTypeRef[] {
++  const seen = new Set<string>([typeKey(ref)])
++  const out: JavaTypeRef[] = []
++  const queue = [ref]
++  while (queue.length > 0 && out.length < limit) {
++    const current = queue.shift()!
++    for (const sub of directSubtypesOf(view, current)) {
++      const key = typeKey(sub)
++      if (!seen.has(key)) {
++        seen.add(key)
++        out.push(sub)
++        queue.push(sub)
++      }
++    }
++  }
++  return out
++}
++
++export function directSubtypesOf(view: JavaSymbolLookup, ref: JavaTypeRef): JavaTypeRef[] {
++  return view
++    .directSubtypes(ref.decl.name)
++    .filter(
++      (sub) => sub.decl !== ref.decl && supertypesOf(view, sub).some((sup) => sup.decl === ref.decl)
++    )
++}
++
++// Calls with a matching argument count first; mismatches stay as lower-ranked candidates.
++export function rankByArity(candidates: JavaMemberRef[], arity: number): JavaMemberRef[] {
++  if (arity < 0) {
++    return candidates
++  }
++  const fits = (s: JavaSymbol): boolean =>
++    s.paramCount === undefined ||
++    s.paramCount === arity ||
++    (!!s.isVarArgs && arity >= s.paramCount - 1)
++  return [...candidates.filter((m) => fits(m.symbol)), ...candidates.filter((m) => !fits(m.symbol))]
++}
++
++// Overrides hide same-arity methods of their supertypes; unrelated types keep every candidate.
++export function dropOverridden(view: JavaSymbolLookup, hits: JavaMemberRef[]): JavaMemberRef[] {
++  const kept: JavaMemberRef[] = []
++  for (const m of hits) {
++    const hidden =
++      m.symbol.kind === 'method' &&
++      kept.some(
++        (k) =>
++          k.symbol.kind === 'method' &&
++          k.symbol.name === m.symbol.name &&
++          k.symbol.paramCount === m.symbol.paramCount &&
++          k.owner.decl !== m.owner.decl &&
++          isSubtypeOf(view, k.owner, m.owner)
++      )
++    if (!hidden) {
++      kept.push(m)
++    }
++  }
++  return kept
++}
++
++export function isSubtypeOf(view: JavaSymbolLookup, sub: JavaTypeRef, sup: JavaTypeRef): boolean {
++  const seen = new Set<string>()
++  const queue = [sub]
++  while (queue.length > 0 && seen.size < 200) {
++    const current = queue.pop()!
++    if (current.decl === sup.decl) {
++      return true
++    }
++    if (!seen.has(typeKey(current))) {
++      seen.add(typeKey(current))
++      queue.push(...supertypesOf(view, current))
++    }
++  }
++  return false
++}
++
++// Honors a qualified declaration (`b.Foo x`) so same-named types in other packages are not confused.
++export function resolveDeclaredType(
++  view: JavaSymbolLookup,
++  type: { typeName?: string; qualifiedTypeName?: string },
++  scope: TypeScopeContext
++): JavaTypeRef[] {
++  if (!type.typeName) {
++    return []
++  }
++  const qualified = type.qualifiedTypeName
++  if (!qualified) {
++    return resolveTypeName(view, type.typeName, scope)
++  }
++  const exact = view.typesByQualifiedName(qualified)
++  if (exact.length > 0) {
++    return exact
++  }
++  const [first, ...rest] = qualified.split('.')
++  let types = resolveTypeName(view, first, scope)
++  for (const name of rest) {
++    types = types.flatMap((t) =>
++      findMembers(view, t, name)
++        .filter((m) => isTypeSymbol(m.symbol))
++        .map((m) => nestedRef(m.owner, m.symbol as JavaTypeDeclaration))
++    )
++  }
++  return types.length > 0 ? types : resolveTypeName(view, type.typeName, scope)
++}
+diff --git a/src/shared/java-nav/java-workspace-index.ts b/src/shared/java-nav/java-workspace-index.ts
+new file mode 100644
+index 000000000..515fadd3e
+--- /dev/null
++++ b/src/shared/java-nav/java-workspace-index.ts
+@@ -0,0 +1,239 @@
++import {
++  parseJavaFile,
++  type JavaFileSymbols,
++  type JavaSymbol,
++  type JavaTypeDeclaration
++} from './java-declaration-parser'
++
++export type JavaTypeRef = {
++  filePath: string
++  file: JavaFileSymbols
++  decl: JavaTypeDeclaration
++  chain: JavaTypeDeclaration[]
++}
++
++export type JavaMemberRef = { symbol: JavaSymbol; owner: JavaTypeRef }
++
++export type JavaSymbolLookup = {
++  typesBySimpleName(name: string): JavaTypeRef[]
++  typesByQualifiedName(qualifiedName: string): JavaTypeRef[]
++  typesInPackage(packageName: string, simpleName: string): JavaTypeRef[]
++  membersByName(name: string): JavaMemberRef[]
++  directSubtypes(superSimpleName: string): JavaTypeRef[]
++}
++
++// key -> file -> values, so replacing a file never scans other files' entries.
++class FileKeyedMultiMap<T> {
++  private byKey = new Map<string, Map<string, T[]>>()
++  private keysByFile = new Map<string, Set<string>>()
++
++  add(key: string, filePath: string, value: T): void {
++    let files = this.byKey.get(key)
++    if (!files) {
++      files = new Map()
++      this.byKey.set(key, files)
++    }
++    const list = files.get(filePath)
++    if (list) {
++      list.push(value)
++    } else {
++      files.set(filePath, [value])
++    }
++    let keys = this.keysByFile.get(filePath)
++    if (!keys) {
++      keys = new Set()
++      this.keysByFile.set(filePath, keys)
++    }
++    keys.add(key)
++  }
++
++  removeFile(filePath: string): void {
++    for (const key of this.keysByFile.get(filePath) ?? []) {
++      const files = this.byKey.get(key)
++      files?.delete(filePath)
++      if (files?.size === 0) {
++        this.byKey.delete(key)
++      }
++    }
++    this.keysByFile.delete(filePath)
++  }
++
++  get(key: string): T[] {
++    const files = this.byKey.get(key)
++    if (!files) {
++      return []
++    }
++    if (files.size === 1) {
++      return files.values().next().value as T[]
++    }
++    return [...files.values()].flat()
++  }
++}
++
++class SymbolTables implements JavaSymbolLookup {
++  private files = new Map<string, JavaFileSymbols>()
++  private simple = new FileKeyedMultiMap<JavaTypeRef>()
++  private qualified = new FileKeyedMultiMap<JavaTypeRef>()
++  private byPackage = new FileKeyedMultiMap<JavaTypeRef>()
++  private members = new FileKeyedMultiMap<JavaMemberRef>()
++  private subtypes = new FileKeyedMultiMap<JavaTypeRef>()
++
++  setFile(filePath: string, file: JavaFileSymbols): void {
++    this.removeFile(filePath)
++    this.files.set(filePath, file)
++    const visit = (decl: JavaTypeDeclaration, parents: JavaTypeDeclaration[]): void => {
++      const ref: JavaTypeRef = { filePath, file, decl, chain: [...parents, decl] }
++      this.simple.add(decl.name, filePath, ref)
++      this.qualified.add(decl.qualifiedName, filePath, ref)
++      if (parents.length === 0) {
++        this.byPackage.add(`${file.packageName}\u0000${decl.name}`, filePath, ref)
++      }
++      for (const superName of new Set(decl.superTypes)) {
++        this.subtypes.add(superName, filePath, ref)
++      }
++      for (const symbol of decl.members) {
++        this.members.add(symbol.name, filePath, { symbol, owner: ref })
++      }
++      for (const nested of decl.nestedTypes) {
++        visit(nested, ref.chain)
++      }
++    }
++    for (const decl of file.types) {
++      visit(decl, [])
++    }
++  }
++
++  removeFile(filePath: string): void {
++    if (!this.files.delete(filePath)) {
++      return
++    }
++    this.simple.removeFile(filePath)
++    this.qualified.removeFile(filePath)
++    this.byPackage.removeFile(filePath)
++    this.members.removeFile(filePath)
++    this.subtypes.removeFile(filePath)
++  }
++
++  hasFile(filePath: string): boolean {
++    return this.files.has(filePath)
++  }
++
++  filePaths(): string[] {
++    return [...this.files.keys()]
++  }
++
++  typesBySimpleName(name: string): JavaTypeRef[] {
++    return this.simple.get(name)
++  }
++
++  typesByQualifiedName(qualifiedName: string): JavaTypeRef[] {
++    return this.qualified.get(qualifiedName)
++  }
++
++  typesInPackage(packageName: string, simpleName: string): JavaTypeRef[] {
++    return this.byPackage.get(`${packageName}\u0000${simpleName}`)
++  }
++
++  membersByName(name: string): JavaMemberRef[] {
++    return this.members.get(name)
++  }
++
++  directSubtypes(superSimpleName: string): JavaTypeRef[] {
++    return this.subtypes.get(superSimpleName)
++  }
++}
++
++// The cursor buffer may differ from what is indexed (unsaved edits, one side of a diff).
++class OverlayLookup implements JavaSymbolLookup {
++  private readonly base: JavaSymbolLookup
++  private readonly overlay: SymbolTables
++  private readonly filePath: string
++
++  constructor(base: JavaSymbolLookup, overlay: SymbolTables, filePath: string) {
++    this.base = base
++    this.overlay = overlay
++    this.filePath = filePath
++  }
++
++  private merge<T extends { filePath: string }>(own: T[], inherited: T[]): T[] {
++    return [...own, ...inherited.filter((r) => r.filePath !== this.filePath)]
++  }
++
++  typesBySimpleName(name: string): JavaTypeRef[] {
++    return this.merge(this.overlay.typesBySimpleName(name), this.base.typesBySimpleName(name))
++  }
++
++  typesByQualifiedName(qualifiedName: string): JavaTypeRef[] {
++    return this.merge(
++      this.overlay.typesByQualifiedName(qualifiedName),
++      this.base.typesByQualifiedName(qualifiedName)
++    )
++  }
++
++  typesInPackage(packageName: string, simpleName: string): JavaTypeRef[] {
++    return this.merge(
++      this.overlay.typesInPackage(packageName, simpleName),
++      this.base.typesInPackage(packageName, simpleName)
++    )
++  }
++
++  membersByName(name: string): JavaMemberRef[] {
++    const inherited = this.base
++      .membersByName(name)
++      .filter((m) => m.owner.filePath !== this.filePath)
++    return [...this.overlay.membersByName(name), ...inherited]
++  }
++
++  directSubtypes(superSimpleName: string): JavaTypeRef[] {
++    return this.merge(
++      this.overlay.directSubtypes(superSimpleName),
++      this.base.directSubtypes(superSimpleName)
++    )
++  }
++}
++
++export class JavaWorkspaceIndex implements JavaSymbolLookup {
++  private tables = new SymbolTables()
++
++  setFile(filePath: string, text: string): void {
++    this.tables.setFile(filePath, parseJavaFile(text))
++  }
++
++  removeFile(filePath: string): void {
++    this.tables.removeFile(filePath)
++  }
++
++  hasFile(filePath: string): boolean {
++    return this.tables.hasFile(filePath)
++  }
++
++  filePaths(): string[] {
++    return this.tables.filePaths()
++  }
++
++  typesBySimpleName(name: string): JavaTypeRef[] {
++    return this.tables.typesBySimpleName(name)
++  }
++
++  typesByQualifiedName(qualifiedName: string): JavaTypeRef[] {
++    return this.tables.typesByQualifiedName(qualifiedName)
++  }
++
++  typesInPackage(packageName: string, simpleName: string): JavaTypeRef[] {
++    return this.tables.typesInPackage(packageName, simpleName)
++  }
++
++  membersByName(name: string): JavaMemberRef[] {
++    return this.tables.membersByName(name)
++  }
++
++  directSubtypes(superSimpleName: string): JavaTypeRef[] {
++    return this.tables.directSubtypes(superSimpleName)
++  }
++
++  withOverlay(filePath: string, file: JavaFileSymbols): JavaSymbolLookup {
++    const overlay = new SymbolTables()
++    overlay.setFile(filePath, file)
++    return new OverlayLookup(this, overlay, filePath)
++  }
++}
